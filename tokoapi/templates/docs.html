@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TokoAPI — Dokumentasi</title>
+<link rel="stylesheet" href="/static/docs.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <p class="kicker">REST API &middot; Flask + SQLite</p>
+    <h1>TokoAPI</h1>
+    <p class="lede">API toko sederhana: akun, produk, keranjang, checkout,
+      dan pembayaran simulasi. Semua harga dalam rupiah.</p>
+    <p class="sim">Pembayaran di API ini SIMULASI &mdash; tanpa gateway
+      asli, tanpa uang sungguhan.</p>
+    <ol class="flow" aria-label="Alur memakai API">
+      <li><b>1</b><span>Daftar</span></li>
+      <li><b>2</b><span>Login</span></li>
+      <li><b>3</b><span>Keranjang</span></li>
+      <li><b>4</b><span>Checkout</span></li>
+      <li><b>5</b><span>Bayar</span></li>
+    </ol>
+  </div>
+</header>
+<main class="wrap">
+  <section class="card">
+    <h2>Cara cepat mencoba</h2>
+    <ol class="steps">
+      <li>Daftar, lalu login dan salin <code>access_token</code>.</li>
+      <li>Kirim token sebagai header
+        <code>Authorization: Bearer &lt;token&gt;</code>.</li>
+      <li>Buat produk (admin), isi keranjang, checkout, lalu bayar simulasi.</li>
+    </ol>
+    <pre tabindex="0"><code>curl -X POST /api/auth/register -H 'Content-Type: application/json' \
+  -d '{"email":"user@toko.local","password":"UserKuat123","name":"User"}'</code></pre>
+  </section>
+
+  <section class="card">
+    <h2>Endpoint</h2>
+    <h3>Autentikasi &amp; akun</h3>
+    <ul class="eps">
+      <li><span class="m get">GET</span><code>/api/health</code><span class="who">Publik</span><span class="desc">Cek layanan hidup</span></li>
+      <li><span class="m post">POST</span><code>/api/auth/register</code><span class="who">Publik</span><span class="desc">Daftar akun user</span></li>
+      <li><span class="m post">POST</span><code>/api/auth/login</code><span class="who">Publik</span><span class="desc">Login, dapat access + refresh token</span></li>
+      <li><span class="m post">POST</span><code>/api/auth/refresh</code><span class="who">Publik</span><span class="desc">Access token baru dari refresh token</span></li>
+      <li><span class="m get">GET</span><code>/api/me</code><span class="who">Login</span><span class="desc">Profil pengguna saat ini</span></li>
+    </ul>
+    <h3>Produk</h3>
+    <ul class="eps">
+      <li><span class="m get">GET</span><code>/api/products?q=&amp;category=&amp;min_price=&amp;max_price=&amp;page=&amp;per_page=</code><span class="who">Publik</span><span class="desc">Cari, saring, dan halaman produk</span></li>
+      <li><span class="m get">GET</span><code>/api/products/&lt;id&gt;</code><span class="who">Publik</span><span class="desc">Detail satu produk</span></li>
+      <li><span class="m post">POST</span><code>/api/products</code><span class="who">Admin</span><span class="desc">Tambah produk</span></li>
+      <li><span class="m put">PUT</span><code>/api/products/&lt;id&gt;</code><span class="who">Admin</span><span class="desc">Ubah produk</span></li>
+      <li><span class="m del">DELETE</span><code>/api/products/&lt;id&gt;</code><span class="who">Admin</span><span class="desc">Hapus produk</span></li>
+    </ul>
+    <h3>Keranjang</h3>
+    <ul class="eps">
+      <li><span class="m get">GET</span><code>/api/cart</code><span class="who">Login</span><span class="desc">Lihat keranjang</span></li>
+      <li><span class="m post">POST</span><code>/api/cart</code><span class="who">Login</span><span class="desc">Tambah ke keranjang</span></li>
+      <li><span class="m put">PUT</span><code>/api/cart/&lt;product_id&gt;</code><span class="who">Login</span><span class="desc">Ubah jumlah</span></li>
+      <li><span class="m del">DELETE</span><code>/api/cart/&lt;product_id&gt;</code><span class="who">Login</span><span class="desc">Hapus dari keranjang</span></li>
+    </ul>
+    <h3>Pesanan &amp; pembayaran</h3>
+    <ul class="eps">
+      <li><span class="m post">POST</span><code>/api/checkout</code><span class="who">Login</span><span class="desc">Buat pesanan, kunci stok 30 menit</span></li>
+      <li><span class="m get">GET</span><code>/api/orders</code><span class="who">Login</span><span class="desc">Pesanan saya</span></li>
+      <li><span class="m get">GET</span><code>/api/orders/&lt;id&gt;</code><span class="who">Login</span><span class="desc">Detail pesanan</span></li>
+      <li><span class="m post">POST</span><code>/api/orders/&lt;id&gt;/pay-simulation</code><span class="who">Login</span><span class="desc">Bayar SIMULASI: berhasil / gagal</span></li>
+      <li><span class="m post">POST</span><code>/api/webhooks/payment-simulation</code><span class="who">Webhook</span><span class="desc">Webhook SIMULASI, butuh X-Webhook-Secret</span></li>
+    </ul>
+    <h3>Admin</h3>
+    <ul class="eps">
+      <li><span class="m get">GET</span><code>/api/admin/orders</code><span class="who">Admin</span><span class="desc">Semua pesanan</span></li>
+      <li><span class="m put">PUT</span><code>/api/admin/orders/&lt;id&gt;</code><span class="who">Admin</span><span class="desc">Ubah status pesanan</span></li>
+      <li><span class="m get">GET</span><code>/api/admin/audit-logs</code><span class="who">Admin</span><span class="desc">Log aktivitas</span></li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>Aturan stok dan pembayaran</h2>
+    <ul>
+      <li>Checkout mengunci stok selama 30 menit (status menunggu bayar).</li>
+      <li>Bayar berhasil: stok berkurang permanen, status dibayar.</li>
+      <li>Bayar gagal atau kedaluwarsa: stok dikembalikan, status gagal / kedaluwarsa.</li>
+      <li>Login dibatasi: 5 kali gagal dalam 15 menit, lalu 429.</li>
+    </ul>
+  </section>
+</main>
+<footer class="wrap"><p>TokoAPI &mdash; preview. Pembayaran SIMULASI.</p></footer>
+</body>
+</html>

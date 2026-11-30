@@ -1,0 +1,108 @@
+/* TokoAPI docs — palet tenang dan rapi: netral hangat + satu aksen teal.
+   frontend-design: satu aksen teal, tanpa warna kedua yang berteriak;
+   unslop: tanpa gradien, tanpa emoji, tanpa label huruf besar berjarak;
+   impeccable: mode Read — struktur untuk dipahami, lalu dibuat enak dibaca;
+   better-ui: radius luar = radius dalam + padding (24 = 8 + 16);
+   hover hanya di @media (hover: hover); masuk bertahap ~100ms;
+   ponytail: tanpa dependensi baru, tanpa JS. */
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: #f6f7f9; color: #1c2333;
+  font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+.wrap { max-width: 880px; margin: 0 auto; padding: 0 16px; }
+.top {
+  background: #ffffff; color: #1c2333; padding: 20px 0 16px;
+  border-bottom: 1px solid #e3e6ea;
+}
+.top .kicker { margin: 0 0 4px; color: #0f766e; font-size: 13px; font-weight: 700; }
+.top h1 { margin: 0 0 6px; font-size: 30px; line-height: 1.1; font-weight: 800; letter-spacing: -1px; }
+.top .lede { margin: 0; max-width: 60ch; color: #5b6675; font-size: 15px; }
+.sim {
+  display: inline-block; margin: 10px 0 0; padding: 6px 10px;
+  background: #eef4f2; color: #0b4f45; border: 1px solid #cfe3de; border-radius: 8px;
+  font-weight: 700; font-size: 13px;
+}
+/* Alur 5 langkah — urutan sungguhan, jadi penomoran memang pantas. */
+.flow {
+  list-style: none; margin: 14px 0 0; padding: 0;
+  display: flex; gap: 8px; flex-wrap: wrap;
+}
+.flow li {
+  display: flex; align-items: center; gap: 8px;
+  background: #ffffff; border: 1px solid #dde2e8;
+  border-radius: 999px; padding: 6px 12px 6px 6px;
+  font-weight: 600; font-size: 14px; color: #1c2333;
+}
+.flow li b {
+  display: grid; place-items: center; width: 24px; height: 24px;
+  background: #0f766e; color: #ffffff; border-radius: 50%;
+  font-size: 13px; font-weight: 800;
+}
+.flow li:not(:last-child)::after {
+  content: "\203A"; margin-left: 4px; color: #9aa5b1; font-weight: 800;
+}
+main { padding: 24px 0 8px; }
+.card {
+  background: #fff; border-radius: 24px; padding: 24px;
+  margin-bottom: 16px;
+  border: 1px solid #e5e8ec;
+  box-shadow: 0 1px 2px rgb(0 0 0 / .06), 0 8px 24px rgb(0 0 0 / .08);
+  animation: rise .45s ease both;
+}
+.card:nth-child(2) { animation-delay: .1s; }
+.card:nth-child(3) { animation-delay: .2s; }
+@keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+.card h2 { margin: 0 0 12px; font-size: 24px; font-weight: 800; letter-spacing: -.4px; }
+.card h3 { margin: 20px 0 8px; font-size: 15px; font-weight: 700; color: #0f766e; }
+.card h3:first-of-type { margin-top: 4px; }
+.steps { margin: 0 0 16px; padding-left: 20px; }
+.steps li { margin-bottom: 4px; }
+.steps li::marker { font-weight: 800; color: #0f766e; }
+pre {
+  margin: 0; padding: 12px; overflow-x: auto;
+  background: #16283a; color: #eaf3ff; border-radius: 8px;
+  font-size: 13px; line-height: 1.5;
+}
+code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 14px; }
+/* Kartu endpoint: badge metode + jalur + siapa + gunanya. */
+.eps { list-style: none; margin: 0; padding: 0; }
+.eps li {
+  display: grid; grid-template-columns: 76px 1fr; gap: 4px 12px;
+  align-items: baseline; padding: 10px 4px;
+  border-bottom: 1px solid #dbe4ee;
+}
+.eps li:last-child { border-bottom: 0; }
+.eps code { font-size: 13.5px; font-weight: 600; color: #1c2333; overflow-wrap: anywhere; }
+.eps .who {
+  grid-column: 2; font-size: 13px; font-weight: 700; color: #0f766e;
+}
+.eps .desc { grid-column: 2; font-size: 14px; color: #52616f; }
+.m {
+  display: inline-block; text-align: center; padding: 2px 0;
+  border-radius: 6px; font-size: 12px; font-weight: 800;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+}
+.m.get { background: #e3f2ec; color: #0b6b4f; }
+.m.post { background: #e6edf9; color: #2b4c9b; }
+.m.put { background: #f7f0d8; color: #7c5a00; }
+.m.del { background: #fbe7e7; color: #b91c1c; }
+ul { margin: 0; padding-left: 20px; }
+ul li { margin-bottom: 4px; }
+footer p { color: #52616f; font-size: 14px; padding-bottom: 24px; }
+a:focus-visible, button:focus-visible { outline: 2px solid #0f766e; outline-offset: 2px; }
+@media (hover: hover) {
+  .card:hover { box-shadow: 0 1px 2px rgb(0 0 0 / .06), 0 12px 32px rgb(0 0 0 / .10); }
+  .eps li:hover { background: #f8faf9; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+}
+@media (max-width: 640px) {
+  .top { padding: 16px 0 14px; }
+  .top h1 { font-size: 26px; }
+  .top .lede { font-size: 16px; }
+  .card { padding: 16px; border-radius: 24px; }
+  .flow li { font-size: 13px; }
+  .eps li { grid-template-columns: 68px 1fr; }
+}
