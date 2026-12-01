@@ -66,7 +66,7 @@ class Order(db.Model):
     status = db.Column(db.String(30), nullable=False, default="menunggu_bayar")
     # menunggu_bayar | dibayar | gagal | kedaluwarsa | dibatalkan | dikirim | selesai
     total = db.Column(db.Integer, nullable=False, default=0)
-    payment = db.Column(db.String(20), nullable=False, default="SIMULASI")
+    payment = db.Column(db.String(20), nullable=False, default="MIDTRANS")
     payment_note = db.Column(db.String(255), nullable=True, default="")
     expires_at = db.Column(db.DateTime, nullable=True)
     created_at = db.Column(db.DateTime, nullable=False, default=_now)

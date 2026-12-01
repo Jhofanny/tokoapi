@@ -1,11 +1,20 @@
 """TokoAPI — semua endpoint.
 
-Pembayaran di sini SIMULASI (tanpa gateway asli), sama seperti QRIS
-KasirKu: label "SIMULASI" ada di respons, halaman docs, dan README.
+Pembayaran via Midtrans Snap (milestone 2): storefront meminta token
+lewat POST /api/orders/<id>/pay, status akhir pesanan datang dari
+webhook POST /api/webhooks/midtrans (verifikasi signature_key).
+Endpoint pay-simulation / webhook simulasi DIHAPUS di milestone 2 —
+pintasan "tandai dibayar gratis" tidak boleh ada di toko sungguhan.
 """
+import base64
+import hashlib
 import hmac
+import json
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 
 from flask import Blueprint, current_app, g, jsonify, request
 from sqlalchemy import update
@@ -20,7 +29,7 @@ from .models import (AuditLog, CartItem, LoginAttempt, Order, OrderItem,
 
 bp = Blueprint("api", __name__)
 
-PAYMENT_LABEL = "SIMULASI"
+PAYMENT_LABEL = "MIDTRANS"
 ORDER_EXPIRY = timedelta(minutes=30)
 # Transisi status pesanan yang diizinkan admin.
 TRANSITIONS = {
@@ -570,7 +579,7 @@ def checkout():
                             f"{item.product.stock}", 400)
         order = Order(user_id=g.user.id, status="menunggu_bayar",
                       payment=PAYMENT_LABEL,
-                      payment_note="Menunggu pembayaran (SIMULASI).",
+                      payment_note="Menunggu pembayaran via Midtrans.",
                       expires_at=_now() + ORDER_EXPIRY)
         db.session.add(order)
         db.session.flush()
@@ -639,34 +648,113 @@ def get_order(order_id):
     return jsonify(order.to_dict())
 
 
-def _apply_payment_result(order, result, actor_id, via):
-    """Satu jalur untuk pay-simulation & webhook: berhasil -> dibayar
-    (stok tetap berkurang), gagal -> gagal + stok kembali. Atomic.
+# ------------------------------------------------- Midtrans (milestone 2)
+MIDTRANS_ORDER_PREFIX = "TOKO"
 
-    Kembalikan order, atau None bila pesanan sudah ditangani request
-    lain yang bersamaan (klaim status gagal) — pemanggil menjawab 409.
-    Tanpa klaim ini, dua 'gagal' bersamaan mengembalikan stok 2x
-    (review-2)."""
-    new_status = "dibayar" if result == "berhasil" else "gagal"
-    if not _claim_order_status(order, new_status):
+
+def _midtrans_order_id(order_id):
+    """ID unik per percobaan bayar: TOKO-<id>-<unix>. Segmen tengah
+    memetakan notifikasi webhook kembali ke pesanan kita."""
+    return f"{MIDTRANS_ORDER_PREFIX}-{order_id}-{int(time.time())}"
+
+
+def _parse_midtrans_order_id(value):
+    """Kembalikan id pesanan dari 'TOKO-<id>-<ts>', atau None bila
+    formatnya tidak cocok."""
+    if not isinstance(value, str):
         return None
-    if result == "berhasil":
+    parts = value.split("-")
+    if len(parts) != 3 or parts[0] != MIDTRANS_ORDER_PREFIX:
+        return None
+    try:
+        return int(parts[1])
+    except ValueError:
+        return None
+
+
+def _midtrans_snap_token(server_key, host, payload):
+    """POST ke Snap /snap/v1/transactions. Kembalikan
+    (token, redirect_url). Mengangkat ValueError bila Midtrans menolak
+    atau responsnya tak valid. Server key TIDAK PERNAH masuk pesan
+    error / log — pemanggil hanya menjawab 502 generik."""
+    body = json.dumps(payload).encode("utf-8")
+    auth = base64.b64encode((server_key + ":").encode("ascii")).decode("ascii")
+    req = urllib.request.Request(
+        host + "/snap/v1/transactions", data=body, method="POST",
+        headers={"Content-Type": "application/json",
+                 "Accept": "application/json",
+                 "Authorization": "Basic " + auth})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise ValueError("midtrans menolak permintaan") from e
+    except (urllib.error.URLError, TimeoutError, ValueError) as e:
+        raise ValueError("tidak bisa menghubungi Midtrans") from e
+    token = data.get("token") if isinstance(data, dict) else None
+    redirect = data.get("redirect_url") if isinstance(data, dict) else None
+    if not token or not redirect:
+        raise ValueError("respons Midtrans tidak lengkap")
+    return token, redirect
+
+
+def _midtrans_signature(order_id, status_code, gross_amount, server_key):
+    """signature_key Midtrans: SHA512(order_id + status_code +
+    gross_amount + server_key), gross_amount persis string yang
+    dikirim Midtrans (mis. "90000.00")."""
+    raw = f"{order_id}{status_code}{gross_amount}{server_key}"
+    return hashlib.sha512(raw.encode("utf-8")).hexdigest()
+
+
+def _apply_midtrans_status(order, tx_status):
+    """Terapkan transaction_status Midtrans ke pesanan. Atomic via
+    klaim status (pola _apply_payment_result yang lama): dua notifikasi
+    bersamaan tidak mengembalikan stok 2x. Pemanggil sudah memastikan
+    status masih menunggu_bayar; bila klaim gagal (balapan), muat ulang
+    dan kembalikan apa adanya. Kembalikan order setelah commit."""
+    if tx_status in ("settlement", "capture"):
+        if not _claim_order_status(order, "dibayar"):
+            db.session.refresh(order)
+            return order
         order.status = "dibayar"
-        order.payment_note = f"Dibayar (SIMULASI via {via})."
-        _audit(actor_id, "order.paid_simulation", "order", order.id, via)
-    else:
+        order.payment = "MIDTRANS"
+        order.payment_note = "Dibayar via Midtrans."
+        _audit(None, "order.paid_midtrans", "order", order.id, tx_status)
+    elif tx_status == "pending":
+        # Belum ada transisi — tetap menunggu_bayar, tanpa jejak audit
+        # (notifikasi pending bisa datang berkali-kali).
+        return order
+    elif tx_status == "expire":
+        if not _claim_order_status(order, "kedaluwarsa"):
+            db.session.refresh(order)
+            return order
+        _restore_stock(order)
+        order.status = "kedaluwarsa"
+        order.payment_note = "Pembayaran kedaluwarsa (Midtrans)."
+        _audit(None, "order.expired_midtrans", "order", order.id, tx_status)
+    else:  # cancel, deny, failure
+        if not _claim_order_status(order, "gagal"):
+            db.session.refresh(order)
+            return order
         _restore_stock(order)
         order.status = "gagal"
-        order.payment_note = f"Pembayaran gagal (SIMULASI via {via})."
-        _audit(actor_id, "order.payment_failed_simulation", "order",
-               order.id, via)
+        order.payment_note = "Pembayaran gagal via Midtrans."
+        _audit(None, "order.payment_failed_midtrans", "order", order.id,
+               tx_status)
     db.session.commit()
     return order
 
 
-@bp.post("/api/orders/<int:order_id>/pay-simulation")
+@bp.post("/api/orders/<int:order_id>/pay")
 @login_required
-def pay_simulation(order_id):
+def pay_midtrans(order_id):
+    # Rate limit seperti endpoint sensitif lain (refresh/webhook).
+    if _rate_limited("pay", request.remote_addr or "unknown", 30, 900):
+        return _err("terlalu banyak percobaan, coba lagi nanti", 429)
+    server_key = current_app.config.get("MIDTRANS_SERVER_KEY")
+    if not server_key:
+        # Fail-secure: pembayaran mati bila key belum di-set.
+        return _err("pembayaran Midtrans belum dikonfigurasi", 503)
     order, err = _order_or_404(order_id)
     if err:
         return err
@@ -676,55 +764,83 @@ def pay_simulation(order_id):
         return jsonify(order.to_dict()), 410
     if order.status != "menunggu_bayar":
         return _err(f"pesanan sudah {order.status}", 409)
-    data = _json()
-    if data is None:
-        return _err("body harus JSON", 400)
-    result = data.get("result")
-    if result not in ("berhasil", "gagal"):
-        return _err('result harus "berhasil" atau "gagal"', 400)
-    order = _apply_payment_result(order, result, g.user.id, "pay-simulation")
-    if order is None:
-        return _err("pesanan sudah diproses", 409)
-    return jsonify(order.to_dict())
+    payload = {
+        "transaction_details": {
+            "order_id": _midtrans_order_id(order.id),
+            "gross_amount": order.total,
+        },
+        # Jumlah item_details harus sama dengan gross_amount — total
+        # kita memang jumlah persis price*qty tiap item.
+        "item_details": [
+            {"id": str(it.product_id), "price": it.price,
+             "quantity": it.qty, "name": it.product_name}
+            for it in order.items],
+        "customer_details": {
+            "first_name": g.user.name, "email": g.user.email},
+    }
+    try:
+        token, redirect_url = _midtrans_snap_token(
+            server_key, current_app.config["MIDTRANS_SNAP_HOST"], payload)
+    except ValueError:
+        return _err("tidak bisa membuat pembayaran, coba lagi", 502)
+    order.payment = "MIDTRANS"
+    order.payment_note = "Menunggu pembayaran via Midtrans."
+    _audit(g.user.id, "order.pay_midtrans", "order", order.id,
+           "token Snap dibuat")
+    db.session.commit()
+    return jsonify({"snap_token": token, "redirect_url": redirect_url})
 
 
-@bp.post("/api/webhooks/payment-simulation")
-def webhook_payment():
-    # Rate limit dulu (review-3, L-14): tebakan secret dibatasi
-    # sebelum secret diperiksa.
-    if _rate_limited("webhook", request.remote_addr or "unknown",
+@bp.post("/api/webhooks/midtrans")
+def webhook_midtrans():
+    # Rate limit dulu: tebakan signature dibatasi sebelum diperiksa.
+    if _rate_limited("webhook-midtrans", request.remote_addr or "unknown",
                      30, 900):
         return _err("terlalu banyak percobaan, coba lagi nanti", 429)
-    secret = current_app.config.get("SIM_WEBHOOK_SECRET")
-    if not secret:
-        # Fail-secure: webhook mati bila secret belum di-set.
-        return _err("webhook simulasi belum dikonfigurasi", 503)
-    given = request.headers.get("X-Webhook-Secret", "")
-    if not hmac.compare_digest(given, secret):
-        return _err("webhook secret salah", 403)
+    server_key = current_app.config.get("MIDTRANS_SERVER_KEY")
+    if not server_key:
+        # Fail-secure: webhook mati bila key belum di-set.
+        return _err("webhook Midtrans belum dikonfigurasi", 503)
     data = _json()
     if data is None:
         return _err("body harus JSON", 400)
-    status = data.get("status")
-    if status not in ("dibayar", "gagal"):
-        return _err('status harus "dibayar" atau "gagal"', 400)
     order_id = data.get("order_id")
-    # order_id non-int (dict/list/str) sebelumnya lolos ke
-    # session.get lalu meledak 500 (review-2).
-    if not isinstance(order_id, int) or isinstance(order_id, bool):
-        return _err("order_id harus angka", 400)
-    order, err = _order_or_404(order_id)
+    status_code = data.get("status_code")
+    gross_amount = data.get("gross_amount")
+    signature = data.get("signature_key")
+    tx_status = data.get("transaction_status")
+    # Midtrans selalu mengirim keempat field ini sebagai string.
+    if not all(isinstance(v, str) and v for v in
+               (order_id, status_code, gross_amount, signature)):
+        return _err("field webhook tidak lengkap", 400)
+    if tx_status not in ("settlement", "capture", "pending", "expire",
+                         "cancel", "deny", "failure"):
+        return _err("transaction_status tidak dikenal", 400)
+    # Verifikasi signature DULU (hanya butuh payload + server key),
+    # sebelum memuat pesanan apa pun.
+    expect = _midtrans_signature(order_id, status_code, gross_amount,
+                                 server_key)
+    if not hmac.compare_digest(signature, expect):
+        return _err("signature_key salah", 403)
+    our_order_id = _parse_midtrans_order_id(order_id)
+    if our_order_id is None:
+        return _err("order_id tidak dikenal", 400)
+    order, err = _order_or_404(our_order_id)
     if err:
         return err
-    if order.status == "kedaluwarsa":
-        return jsonify(order.to_dict()), 410
+    # Jumlah harus cocok persis dengan total pesanan (Decimal: string
+    # "90000.00" dari Midtrans sama dengan 90000).
+    try:
+        amount = Decimal(gross_amount)
+    except InvalidOperation:
+        return _err("gross_amount tidak valid", 400)
+    if amount != Decimal(order.total):
+        return _err("gross_amount tidak cocok dengan total pesanan", 400)
+    # Idempotent: pesanan yang sudah final diabaikan — notifikasi
+    # duplikat dari Midtrans tetap dibalas 200 agar tidak di-retry.
     if order.status != "menunggu_bayar":
-        return _err(f"pesanan sudah {order.status}", 409)
-    result = "berhasil" if status == "dibayar" else "gagal"
-    order = _apply_payment_result(order, result, None, "webhook-simulasi")
-    if order is None:
-        return _err("pesanan sudah diproses", 409)
-    return jsonify(order.to_dict())
+        return jsonify(order.to_dict())
+    return jsonify(_apply_midtrans_status(order, tx_status).to_dict())
 
 
 # ------------------------------------------------------------- admin

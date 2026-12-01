@@ -37,10 +37,29 @@ def create_app(config=None):
         (config or {}).get("SQLALCHEMY_DATABASE_URI")
         or os.environ.get("DATABASE_URL", "sqlite:///tokoapi.db"))
     app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
-    app.config["SIM_WEBHOOK_SECRET"] = (
-        (config or {}).get("SIM_WEBHOOK_SECRET")
-        if config and "SIM_WEBHOOK_SECRET" in config
-        else os.environ.get("SIM_WEBHOOK_SECRET"))
+    # Midtrans (milestone 2): server key RAHASIA, client key PUBLIK.
+    # Sengaja TIDAK wajib di start (fail-secure per-endpoint: pay dan
+    # webhook menjawab 503 bila server key belum di-set) — deploy lama
+    # tanpa Midtrans tetap jalan, pembayaran mati dengan jujur.
+    app.config["MIDTRANS_SERVER_KEY"] = (
+        (config or {}).get("MIDTRANS_SERVER_KEY")
+        if config and "MIDTRANS_SERVER_KEY" in config
+        else os.environ.get("MIDTRANS_SERVER_KEY"))
+    app.config["MIDTRANS_CLIENT_KEY"] = (
+        (config or {}).get("MIDTRANS_CLIENT_KEY")
+        if config and "MIDTRANS_CLIENT_KEY" in config
+        else os.environ.get("MIDTRANS_CLIENT_KEY"))
+    if config and "MIDTRANS_IS_PRODUCTION" in config:
+        app.config["MIDTRANS_IS_PRODUCTION"] = bool(
+            config["MIDTRANS_IS_PRODUCTION"])
+    else:
+        app.config["MIDTRANS_IS_PRODUCTION"] = (
+            os.environ.get("MIDTRANS_IS_PRODUCTION", "").strip().lower()
+            in ("1", "true", "yes"))
+    app.config["MIDTRANS_SNAP_HOST"] = (
+        "https://app.midtrans.com"
+        if app.config["MIDTRANS_IS_PRODUCTION"]
+        else "https://app.sandbox.midtrans.com")
     app.config["RATE_LIMIT_LOGIN"] = int(
         (config or {}).get("RATE_LIMIT_LOGIN")
         or os.environ.get("RATE_LIMIT_LOGIN", "5"))

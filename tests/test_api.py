@@ -3,11 +3,14 @@
 Dijalankan: python -m unittest discover -s tests -v
 Setiap tes memakai DB SQLite in-memory + secret test eksplisit.
 """
+import hashlib
 import json
 import os
 import time
 import unittest
+import urllib.error
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 os.environ["TOKOAPI_TESTING"] = "1"
 
@@ -20,6 +23,32 @@ def _h(token):
     return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
 
+# Server key Midtrans PALSU (hanya untuk menghitung signature_key di tes;
+# panggilan HTTP ke Midtrans selalu di-mock, tidak pernah ke internet).
+MIDTRANS_TEST_KEY = "test-midtrans-server-key-1234567890"
+
+
+def _sig_midtrans(order_id, status_code="200", gross_amount="90000.00"):
+    raw = f"{order_id}{status_code}{gross_amount}{MIDTRANS_TEST_KEY}"
+    return hashlib.sha512(raw.encode()).hexdigest()
+
+
+class _FakeSnapResponse:
+    """Respons palsu urlopen untuk Snap: mendukung with + read()."""
+
+    def __init__(self, payload):
+        self._body = json.dumps(payload).encode()
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
 class TokoAPITestCase(unittest.TestCase):
     def setUp(self):
         self.app = create_app({
@@ -28,6 +57,7 @@ class TokoAPITestCase(unittest.TestCase):
             "JWT_SECRET_KEY": "test-secret-yang-cukup-panjang-123456",
             "SECRET_KEY": "test-secret-key-123456",
             "SIM_WEBHOOK_SECRET": "webhook-test-secret",
+            "MIDTRANS_SERVER_KEY": MIDTRANS_TEST_KEY,
             "RATE_LIMIT_LOGIN": 5,
         })
         self.client = self.app.test_client()
@@ -74,6 +104,18 @@ class TokoAPITestCase(unittest.TestCase):
     def _checkout(self, token):
         return self.client.post("/api/checkout", json={},
                                 headers=_h(token))
+
+    def _midtrans_order_id(self, order_id):
+        return f"TOKO-{order_id}-{int(time.time())}"
+
+    def _midtrans_webhook(self, midtrans_order_id, tx_status,
+                          gross_amount="90000.00", status_code="200"):
+        return self.client.post("/api/webhooks/midtrans", json={
+            "order_id": midtrans_order_id, "status_code": status_code,
+            "gross_amount": gross_amount,
+            "signature_key": _sig_midtrans(
+                midtrans_order_id, status_code, gross_amount),
+            "transaction_status": tx_status})
 
     # -- 1. config fail-secure ----------------------------------------
     def test_missing_jwt_secret_raises_in_production(self):
@@ -273,7 +315,7 @@ class TokoAPITestCase(unittest.TestCase):
         body = r.get_json()
         self.assertEqual(body["status"], "menunggu_bayar")
         self.assertEqual(body["total"], 90000)
-        self.assertEqual(body["payment"], "SIMULASI")
+        self.assertEqual(body["payment"], "MIDTRANS")
         with self.app.app_context():
             prod = db.session.get(Product, p["id"])
             self.assertEqual(prod.stock, 8)  # dikunci saat checkout
@@ -296,7 +338,7 @@ class TokoAPITestCase(unittest.TestCase):
         with self.app.app_context():
             self.assertEqual(db.session.get(Product, p["id"]).stock, 0)
 
-    # -- 6. bayar simulasi + webhook --------------------------------------
+    # -- 6. bayar Midtrans + webhook --------------------------------------
     def _paid_order_setup(self):
         token = self._user_token()
         p = self._mk_product(stock=10, price=45000)
@@ -304,81 +346,217 @@ class TokoAPITestCase(unittest.TestCase):
         order = self._checkout(token).get_json()
         return token, p, order
 
-    def test_pay_simulation_success_keeps_stock_reserved(self):
+    def test_pay_ok_returns_snap_token(self):
         token, p, order = self._paid_order_setup()
-        r = self.client.post(f"/api/orders/{order['id']}/pay-simulation",
-                             json={"result": "berhasil"},
-                             headers=_h(token))
+        fake = _FakeSnapResponse({
+            "token": "SNAP-TOKEN-123",
+            "redirect_url": "https://app.sandbox.midtrans.com/snap/v2/vtweb/SNAP-TOKEN-123"})
+        with patch("urllib.request.urlopen", return_value=fake):
+            r = self.client.post(f"/api/orders/{order['id']}/pay",
+                                 headers=_h(token))
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json()["status"], "dibayar")
-        self.assertIn("SIMULASI", r.get_json()["payment_note"])
+        body = r.get_json()
+        self.assertEqual(body["snap_token"], "SNAP-TOKEN-123")
+        self.assertEqual(
+            body["redirect_url"],
+            "https://app.sandbox.midtrans.com/snap/v2/vtweb/SNAP-TOKEN-123")
         with self.app.app_context():
-            self.assertEqual(db.session.get(Product, p["id"]).stock, 8)
+            o = db.session.get(Order, order["id"])
+            self.assertEqual(o.status, "menunggu_bayar")
+            self.assertEqual(o.payment, "MIDTRANS")
 
-    def test_pay_simulation_failed_restores_stock(self):
+    def test_pay_without_login_401(self):
         token, p, order = self._paid_order_setup()
-        r = self.client.post(f"/api/orders/{order['id']}/pay-simulation",
-                             json={"result": "gagal"},
-                             headers=_h(token))
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json()["status"], "gagal")
-        with self.app.app_context():
-            self.assertEqual(db.session.get(Product, p["id"]).stock, 10)
-
-    def test_pay_twice_409(self):
-        token, p, order = self._paid_order_setup()
-        self.client.post(f"/api/orders/{order['id']}/pay-simulation",
-                         json={"result": "berhasil"}, headers=_h(token))
-        r = self.client.post(f"/api/orders/{order['id']}/pay-simulation",
-                             json={"result": "berhasil"}, headers=_h(token))
-        self.assertEqual(r.status_code, 409)
+        r = self.client.post(f"/api/orders/{order['id']}/pay")
+        self.assertEqual(r.status_code, 401)
 
     def test_pay_other_users_order_403(self):
         token, p, order = self._paid_order_setup()
         self._register(email="lain@toko.local")
         t2 = self._login("lain@toko.local", "UserKuat123")
-        r = self.client.post(f"/api/orders/{order['id']}/pay-simulation",
-                             json={"result": "berhasil"}, headers=_h(t2))
+        r = self.client.post(f"/api/orders/{order['id']}/pay",
+                             headers=_h(t2))
         self.assertEqual(r.status_code, 403)
 
-    def test_expired_order_pay_restores_stock(self):
+    def test_pay_expired_order_410(self):
         token, p, order = self._paid_order_setup()
         with self.app.app_context():
             o = db.session.get(Order, order["id"])
             o.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
             db.session.commit()
-        r = self.client.post(f"/api/orders/{order['id']}/pay-simulation",
-                             json={"result": "berhasil"}, headers=_h(token))
+        r = self.client.post(f"/api/orders/{order['id']}/pay",
+                             headers=_h(token))
         self.assertEqual(r.status_code, 410)
         self.assertEqual(r.get_json()["status"], "kedaluwarsa")
         with self.app.app_context():
             self.assertEqual(db.session.get(Product, p["id"]).stock, 10)
 
-    def test_webhook_success_and_wrong_secret(self):
+    def test_pay_twice_allowed_retry_then_409_after_paid(self):
+        # Bayar dua kali sebelum lunas = coba lagi (token baru), bukan
+        # error: pengguna boleh menutup popup Snap lalu bayar ulang.
         token, p, order = self._paid_order_setup()
-        r = self.client.post("/api/webhooks/payment-simulation", json={
-            "order_id": order["id"], "status": "dibayar"},
-            headers={"X-Webhook-Secret": "salah"})
-        self.assertEqual(r.status_code, 403)
-        r = self.client.post("/api/webhooks/payment-simulation", json={
-            "order_id": order["id"], "status": "dibayar"},
-            headers={"X-Webhook-Secret": "webhook-test-secret"})
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json()["status"], "dibayar")
-        self.assertIn("SIMULASI", r.get_json()["payment_note"])
+        fake = _FakeSnapResponse({"token": "T1",
+                                  "redirect_url": "https://x/1"})
+        with patch("urllib.request.urlopen", return_value=fake):
+            self.assertEqual(self.client.post(
+                f"/api/orders/{order['id']}/pay",
+                headers=_h(token)).status_code, 200)
+            self.assertEqual(self.client.post(
+                f"/api/orders/{order['id']}/pay",
+                headers=_h(token)).status_code, 200)
+        # Setelah webhook settlement, bayar lagi -> 409.
+        mid = self._midtrans_order_id(order["id"])
+        self.assertEqual(
+            self._midtrans_webhook(mid, "settlement").status_code, 200)
+        with patch("urllib.request.urlopen", return_value=fake):
+            r = self.client.post(f"/api/orders/{order['id']}/pay",
+                                 headers=_h(token))
+        self.assertEqual(r.status_code, 409)
 
-    def test_webhook_without_secret_configured_503(self):
+    def test_pay_midtrans_error_502(self):
+        token, p, order = self._paid_order_setup()
+        err = urllib.error.HTTPError(
+            "https://app.sandbox.midtrans.com/snap/v1/transactions",
+            401, "Unauthorized", {}, None)
+        with patch("urllib.request.urlopen", side_effect=err):
+            r = self.client.post(f"/api/orders/{order['id']}/pay",
+                                 headers=_h(token))
+        self.assertEqual(r.status_code, 502)
+
+    def test_pay_without_server_key_503(self):
         app2 = create_app({"TESTING": True,
                            "SQLALCHEMY_DATABASE_URI": "sqlite://",
                            "JWT_SECRET_KEY": "test-secret-yang-cukup-panjang-123456",
                            "SECRET_KEY": "test-secret-key-123456",
-                           "SIM_WEBHOOK_SECRET": None})
+                           "MIDTRANS_SERVER_KEY": None})
         c2 = app2.test_client()
         with app2.app_context():
             db.create_all()
-        r = c2.post("/api/webhooks/payment-simulation", json={
-            "order_id": 1, "status": "dibayar"},
-            headers={"X-Webhook-Secret": "apa-pun"})
+            u = User(email="u@toko.local", name="U")
+            u.password_hash = hash_password("UserKuat123")
+            db.session.add(u)
+            db.session.commit()
+        r = c2.post("/api/auth/login", json={
+            "email": "u@toko.local", "password": "UserKuat123"})
+        tok = r.get_json()["access_token"]
+        r = c2.post("/api/orders/1/pay", headers=_h(tok))
+        self.assertEqual(r.status_code, 503)
+
+    def test_webhook_settlement_marks_paid(self):
+        token, p, order = self._paid_order_setup()
+        mid = self._midtrans_order_id(order["id"])
+        r = self._midtrans_webhook(mid, "settlement")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["status"], "dibayar")
+        self.assertIn("Midtrans", r.get_json()["payment_note"])
+        with self.app.app_context():
+            self.assertEqual(db.session.get(Product, p["id"]).stock, 8)
+
+    def test_webhook_capture_marks_paid(self):
+        token, p, order = self._paid_order_setup()
+        mid = self._midtrans_order_id(order["id"])
+        r = self._midtrans_webhook(mid, "capture")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["status"], "dibayar")
+
+    def test_webhook_pending_keeps_waiting(self):
+        token, p, order = self._paid_order_setup()
+        mid = self._midtrans_order_id(order["id"])
+        r = self._midtrans_webhook(mid, "pending")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["status"], "menunggu_bayar")
+        with self.app.app_context():
+            self.assertEqual(db.session.get(Product, p["id"]).stock, 8)
+
+    def test_webhook_expire_restores_stock(self):
+        token, p, order = self._paid_order_setup()
+        mid = self._midtrans_order_id(order["id"])
+        r = self._midtrans_webhook(mid, "expire")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["status"], "kedaluwarsa")
+        with self.app.app_context():
+            self.assertEqual(db.session.get(Product, p["id"]).stock, 10)
+
+    def test_webhook_cancel_restores_stock(self):
+        token, p, order = self._paid_order_setup()
+        mid = self._midtrans_order_id(order["id"])
+        r = self._midtrans_webhook(mid, "cancel")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["status"], "gagal")
+        with self.app.app_context():
+            self.assertEqual(db.session.get(Product, p["id"]).stock, 10)
+
+    def test_webhook_wrong_signature_403(self):
+        token, p, order = self._paid_order_setup()
+        mid = self._midtrans_order_id(order["id"])
+        r = self.client.post("/api/webhooks/midtrans", json={
+            "order_id": mid, "status_code": "200",
+            "gross_amount": "90000.00",
+            "signature_key": "0" * 128,
+            "transaction_status": "settlement"})
+        self.assertEqual(r.status_code, 403)
+        with self.app.app_context():
+            self.assertEqual(db.session.get(Order, order["id"]).status,
+                             "menunggu_bayar")
+
+    def test_webhook_wrong_amount_400(self):
+        token, p, order = self._paid_order_setup()
+        mid = self._midtrans_order_id(order["id"])
+        # Signature VALID untuk jumlah yang salah — server harus menolak
+        # karena jumlah tidak cocok dengan total pesanan.
+        r = self._midtrans_webhook(mid, "settlement", gross_amount="1.00")
+        self.assertEqual(r.status_code, 400)
+        with self.app.app_context():
+            self.assertEqual(db.session.get(Order, order["id"]).status,
+                             "menunggu_bayar")
+
+    def test_webhook_duplicate_ignored(self):
+        token, p, order = self._paid_order_setup()
+        mid = self._midtrans_order_id(order["id"])
+        r = self._midtrans_webhook(mid, "cancel")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["status"], "gagal")
+        # Notifikasi duplikat: tetap 200, stok TIDAK kembali dua kali.
+        r = self._midtrans_webhook(mid, "cancel")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["status"], "gagal")
+        with self.app.app_context():
+            self.assertEqual(db.session.get(Product, p["id"]).stock, 10)
+
+    def test_webhook_duplicate_settlement_ignored(self):
+        token, p, order = self._paid_order_setup()
+        mid = self._midtrans_order_id(order["id"])
+        self.assertEqual(
+            self._midtrans_webhook(mid, "settlement").status_code, 200)
+        r = self._midtrans_webhook(mid, "settlement")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["status"], "dibayar")
+
+    def test_webhook_unknown_status_400(self):
+        token, p, order = self._paid_order_setup()
+        mid = self._midtrans_order_id(order["id"])
+        r = self._midtrans_webhook(mid, "weird")
+        self.assertEqual(r.status_code, 400)
+
+    def test_webhook_malformed_order_id_400(self):
+        # Signature VALID untuk string ini — server harus menolak karena
+        # format order_id bukan TOKO-<id>-<ts>.
+        r = self._midtrans_webhook("bukan-format", "settlement")
+        self.assertEqual(r.status_code, 400)
+
+    def test_webhook_without_server_key_503(self):
+        app2 = create_app({"TESTING": True,
+                           "SQLALCHEMY_DATABASE_URI": "sqlite://",
+                           "JWT_SECRET_KEY": "test-secret-yang-cukup-panjang-123456",
+                           "SECRET_KEY": "test-secret-key-123456",
+                           "MIDTRANS_SERVER_KEY": None})
+        c2 = app2.test_client()
+        with app2.app_context():
+            db.create_all()
+        r = c2.post("/api/webhooks/midtrans", json={
+            "order_id": "TOKO-1-123", "status_code": "200",
+            "gross_amount": "90000.00", "signature_key": "x" * 128,
+            "transaction_status": "settlement"})
         self.assertEqual(r.status_code, 503)
 
     def test_list_my_orders(self):
@@ -390,8 +568,9 @@ class TokoAPITestCase(unittest.TestCase):
     # -- 7. admin pesanan + audit log --------------------------------------
     def test_admin_list_orders_and_change_status(self):
         token, p, order = self._paid_order_setup()
-        self.client.post(f"/api/orders/{order['id']}/pay-simulation",
-                         json={"result": "berhasil"}, headers=_h(token))
+        mid = self._midtrans_order_id(order["id"])
+        self.assertEqual(
+            self._midtrans_webhook(mid, "settlement").status_code, 200)
         r = self.client.get("/api/admin/orders",
                             headers=_h(self.admin_token))
         self.assertEqual(r.status_code, 200)
@@ -414,8 +593,9 @@ class TokoAPITestCase(unittest.TestCase):
 
     def test_audit_log_records_admin_and_payment(self):
         token, p, order = self._paid_order_setup()
-        self.client.post(f"/api/orders/{order['id']}/pay-simulation",
-                         json={"result": "berhasil"}, headers=_h(token))
+        mid = self._midtrans_order_id(order["id"])
+        self.assertEqual(
+            self._midtrans_webhook(mid, "settlement").status_code, 200)
         self.client.put(f"/api/admin/orders/{order['id']}",
                         json={"status": "dikirim"},
                         headers=_h(self.admin_token))
@@ -424,13 +604,13 @@ class TokoAPITestCase(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         actions = [e["action"] for e in r.get_json()["items"]]
         self.assertIn("order.status", actions)
-        self.assertIn("order.paid_simulation", actions)
+        self.assertIn("order.paid_midtrans", actions)
 
     # -- 8. docs + keamanan dasar ------------------------------------------
-    def test_docs_home_200_and_mentions_simulasi(self):
+    def test_docs_home_200_and_mentions_midtrans(self):
         r = self.client.get("/")
         self.assertEqual(r.status_code, 200)
-        self.assertIn("SIMULASI", r.get_data(as_text=True))
+        self.assertIn("Midtrans", r.get_data(as_text=True))
         self.assertIn("TokoAPI", r.get_data(as_text=True))
 
     def test_health_200(self):
@@ -457,6 +637,7 @@ class TokoAPISecurityReview2TestCase(unittest.TestCase):
             "JWT_SECRET_KEY": "test-secret-yang-cukup-panjang-123456",
             "SECRET_KEY": "test-secret-key-123456",
             "SIM_WEBHOOK_SECRET": "webhook-test-secret",
+            "MIDTRANS_SERVER_KEY": MIDTRANS_TEST_KEY,
             "RATE_LIMIT_LOGIN": 5,
         })
         self.client = self.app.test_client()
@@ -527,19 +708,22 @@ class TokoAPISecurityReview2TestCase(unittest.TestCase):
             self.client.get("/api/orders?per_page=xyz",
                             headers=_h(token)).status_code, 400)
 
-    # -- webhook order_id -------------------------------------------------
+    # -- webhook Midtrans: field tak valid -------------------------------
     def test_webhook_order_id_dict_400_not_500(self):
-        r = self.client.post("/api/webhooks/payment-simulation",
-                             json={"order_id": {"a": 1}, "status": "dibayar"},
-                             headers={"X-Webhook-Secret":
-                                      "webhook-test-secret"})
+        r = self.client.post("/api/webhooks/midtrans", json={
+            "order_id": {"a": 1}, "status_code": "200",
+            "gross_amount": "90000.00",
+            "signature_key": "x" * 128,
+            "transaction_status": "settlement"})
         self.assertEqual(r.status_code, 400)
 
     def test_webhook_order_id_string_400_not_500(self):
-        r = self.client.post("/api/webhooks/payment-simulation",
-                             json={"order_id": "abc", "status": "dibayar"},
-                             headers={"X-Webhook-Secret":
-                                      "webhook-test-secret"})
+        mid = "TOKO-abc-123"
+        r = self.client.post("/api/webhooks/midtrans", json={
+            "order_id": mid, "status_code": "200",
+            "gross_amount": "90000.00",
+            "signature_key": _sig_midtrans(mid),
+            "transaction_status": "settlement"})
         self.assertEqual(r.status_code, 400)
 
     # -- batas nilai -------------------------------------------------------
@@ -619,13 +803,16 @@ class TokoAPISecurityReview2TestCase(unittest.TestCase):
 
     def test_pay_failed_twice_restores_stock_once(self):
         token, p, order = self._paid_order_setup(stock=10)
-        url = f"/api/orders/{order['id']}/pay-simulation"
-        r = self.client.post(url, json={"result": "gagal"},
-                             headers=_h(token))
+        mid = f"TOKO-{order['id']}-{int(time.time())}"
+        body = {"order_id": mid, "status_code": "200",
+                "gross_amount": "90000.00",
+                "signature_key": _sig_midtrans(mid),
+                "transaction_status": "cancel"}
+        r = self.client.post("/api/webhooks/midtrans", json=body)
         self.assertEqual(r.status_code, 200)
-        r = self.client.post(url, json={"result": "gagal"},
-                             headers=_h(token))
-        self.assertEqual(r.status_code, 409)
+        # Notifikasi duplikat: tetap 200, stok TIDAK kembali dua kali.
+        r = self.client.post("/api/webhooks/midtrans", json=body)
+        self.assertEqual(r.status_code, 200)
         with self.app.app_context():
             self.assertEqual(db.session.get(Product, p["id"]).stock, 10)
 
@@ -719,6 +906,7 @@ class TokoAPISecurityReview3TestCase(unittest.TestCase):
             "JWT_SECRET_KEY": "test-secret-yang-cukup-panjang-123456",
             "SECRET_KEY": "test-secret-key-123456",
             "SIM_WEBHOOK_SECRET": "webhook-test-secret",
+            "MIDTRANS_SERVER_KEY": MIDTRANS_TEST_KEY,
             "RATE_LIMIT_LOGIN": 5,
         })
         self.client = self.app.test_client()
@@ -974,14 +1162,14 @@ class TokoAPISecurityReview3TestCase(unittest.TestCase):
         self.assertEqual(r.status_code, 429)
 
     def test_webhook_rate_limit_429(self):
+        # Body tak valid (order_id angka) -> 400, tapi tetap dihitung
+        # rate limit; percobaan ke-31 dalam 15 menit -> 429.
         for _ in range(30):
-            r = self.client.post("/api/webhooks/payment-simulation",
-                                 json={"order_id": 1, "status": "dibayar"},
-                                 headers={"X-Webhook-Secret": "salah"})
-            self.assertEqual(r.status_code, 403)
-        r = self.client.post("/api/webhooks/payment-simulation",
-                             json={"order_id": 1, "status": "dibayar"},
-                             headers={"X-Webhook-Secret": "salah"})
+            r = self.client.post("/api/webhooks/midtrans",
+                                 json={"order_id": 1, "status": "dibayar"})
+            self.assertEqual(r.status_code, 400)
+        r = self.client.post("/api/webhooks/midtrans",
+                             json={"order_id": 1, "status": "dibayar"})
         self.assertEqual(r.status_code, 429)
 
 
