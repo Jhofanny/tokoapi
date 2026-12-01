@@ -37,29 +37,36 @@ def create_app(config=None):
         (config or {}).get("SQLALCHEMY_DATABASE_URI")
         or os.environ.get("DATABASE_URL", "sqlite:///tokoapi.db"))
     app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
-    # Midtrans (milestone 2): server key RAHASIA, client key PUBLIK.
+    # Tripay (milestone 2, ganti Midtrans 2026-12-01): merchant code +
+    # API key + private key dari dashboard Tripay (Sandbox: API &
+    # Integrasi > Simulator > Merchant > Detail). API key + private
+    # key RAHASIA; merchant code bukan rahasia tapi tetap di .env.
     # Sengaja TIDAK wajib di start (fail-secure per-endpoint: pay dan
-    # webhook menjawab 503 bila server key belum di-set) — deploy lama
-    # tanpa Midtrans tetap jalan, pembayaran mati dengan jujur.
-    app.config["MIDTRANS_SERVER_KEY"] = (
-        (config or {}).get("MIDTRANS_SERVER_KEY")
-        if config and "MIDTRANS_SERVER_KEY" in config
-        else os.environ.get("MIDTRANS_SERVER_KEY"))
-    app.config["MIDTRANS_CLIENT_KEY"] = (
-        (config or {}).get("MIDTRANS_CLIENT_KEY")
-        if config and "MIDTRANS_CLIENT_KEY" in config
-        else os.environ.get("MIDTRANS_CLIENT_KEY"))
-    if config and "MIDTRANS_IS_PRODUCTION" in config:
-        app.config["MIDTRANS_IS_PRODUCTION"] = bool(
-            config["MIDTRANS_IS_PRODUCTION"])
+    # webhook menjawab 503 bila key belum di-set) — deploy lama tanpa
+    # Tripay tetap jalan, pembayaran mati dengan jujur.
+    # TRIPAY_API_HOST bisa di-override env (untuk mock lokal di
+    # test-local/tripay_mock.py); default ikut IS_PRODUCTION.
+    for _key in ("TRIPAY_MERCHANT_CODE", "TRIPAY_API_KEY",
+                 "TRIPAY_PRIVATE_KEY"):
+        app.config[_key] = (
+            (config or {}).get(_key)
+            if config and _key in config
+            else os.environ.get(_key))
+    if config and "TRIPAY_IS_PRODUCTION" in config:
+        app.config["TRIPAY_IS_PRODUCTION"] = bool(
+            config["TRIPAY_IS_PRODUCTION"])
     else:
-        app.config["MIDTRANS_IS_PRODUCTION"] = (
-            os.environ.get("MIDTRANS_IS_PRODUCTION", "").strip().lower()
+        app.config["TRIPAY_IS_PRODUCTION"] = (
+            os.environ.get("TRIPAY_IS_PRODUCTION", "").strip().lower()
             in ("1", "true", "yes"))
-    app.config["MIDTRANS_SNAP_HOST"] = (
-        "https://app.midtrans.com"
-        if app.config["MIDTRANS_IS_PRODUCTION"]
-        else "https://app.sandbox.midtrans.com")
+    app.config["TRIPAY_API_HOST"] = (
+        (config or {}).get("TRIPAY_API_HOST")
+        if config and "TRIPAY_API_HOST" in config
+        else os.environ.get(
+            "TRIPAY_API_HOST",
+            "https://tripay.co.id/api"
+            if app.config["TRIPAY_IS_PRODUCTION"]
+            else "https://tripay.co.id/api-sandbox"))
     app.config["RATE_LIMIT_LOGIN"] = int(
         (config or {}).get("RATE_LIMIT_LOGIN")
         or os.environ.get("RATE_LIMIT_LOGIN", "5"))

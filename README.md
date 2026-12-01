@@ -5,11 +5,11 @@
 REST API e-commerce dengan Flask + SQLite. Daftar, login, cari produk, isi keranjang, checkout, bayar — semua lewat HTTP request, semua dalam rupiah.
 
 [![Live](https://img.shields.io/badge/live-tokoapi.meyzel.my.id-0f766e)](https://tokoapi.meyzel.my.id/)
-[![Tests](https://img.shields.io/badge/tests-85%20passing-0f766e)](#tes)
+[![Tests](https://img.shields.io/badge/tests-99%20passing-0f766e)](#tes)
 [![Python](https://img.shields.io/badge/python-3.12-blue)](#jalankan-lokal)
 [![Flask](https://img.shields.io/badge/flask-3.x-black)](#jalankan-lokal)
 
-> ⚠️ **Pembayaran via Midtrans Sandbox** — tanpa uang sungguhan. Endpoint pay membuat transaksi Snap (`snap_token`); status akhir pesanan ditentukan webhook Midtrans yang terverifikasi signature-nya.
+> ⚠️ **Pembayaran via Tripay Sandbox** — tanpa uang sungguhan. Endpoint pay membuat transaksi Tripay (`pay_code`/`qr_url`/`checkout_url`); status akhir pesanan ditentukan webhook Tripay yang terverifikasi signature HMAC-SHA256.
 
 ## Coba langsung
 
@@ -33,12 +33,15 @@ curl -s -X POST $BASE/api/checkout -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{}'
 # -> {"id":1,"status":"menunggu_bayar","total":90000,...}
 
-# 4. Bayar (Midtrans Sandbox)
+# 4. Bayar (Tripay Sandbox)
 curl -s -X POST $BASE/api/orders/1/pay \
-  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{}'
-# -> {"snap_token":"...","redirect_url":"https://app.sandbox.midtrans.com/..."}
-# Buka redirect_url / pakai snap_token di Snap.js, bayar dengan kartu tes
-# Sandbox. Status "dibayar" masuk lewat webhook Midtrans.
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"method":"QRIS2"}'
+# -> {"reference":"T0001...","qr_url":"https://tripay.co.id/qr/...",
+#     "instructions":[...],"expired_at":...}
+# Scan QR-nya (atau bayar VA/retail pakai pay_code). Status "dibayar"
+# masuk lewat webhook Tripay; bisa juga dicek manual:
+curl -s $BASE/api/orders/1/payment-status -H "Authorization: Bearer $TOKEN"
 ```
 
 Atau buka dokumentasi interaktifnya di **[tokoapi.meyzel.my.id](https://tokoapi.meyzel.my.id/)** — semua endpoint ada di sana.
@@ -51,7 +54,7 @@ flowchart LR
     B --> C[Lihat Produk]
     C --> D[Keranjang]
     D --> E[Checkout · stok dikunci]
-    E --> F[Bayar · Midtrans Snap]
+    E --> F[Bayar · Tripay]
     F --> G[Dibayar via webhook · stok berkurang]
 ```
 
@@ -62,7 +65,7 @@ flowchart LR
 | 🔐 **Auth JWT** | Access 15 menit + refresh 7 hari, peran `admin`/`user`. Refresh dirotasi dan bisa dicabut (`POST /api/auth/logout`); token curian yang dipakai ulang langsung mencabut semua token user. |
 | 🛒 **Keranjang** | Tambah/ubah/hapus per user, terisolasi antar user, dicek stok. |
 | 📦 **Checkout atomik** | Kunci stok 30 menit, hitung total, kosongkan keranjang — satu transaksi DB. Gagal bayar atau kedaluwarsa → stok kembali. |
-| 💳 **Bayar Midtrans** | `POST /api/orders/<id>/pay` → `snap_token` (Snap Sandbox/Production) + webhook `POST /api/webhooks/midtrans` (verifikasi `signature_key` SHA512, cek `gross_amount`, idempotent). `settlement`/`capture` → `dibayar`; `cancel`/`deny`/`failure` → `gagal` + stok kembali; `expire` → `kedaluwarsa`. |
+| 💳 **Bayar Tripay** | `POST /api/orders/<id>/pay` → transaksi Tripay (`pay_code`/`qr_url`/`checkout_url` + `instructions`) + webhook `POST /api/webhooks/tripay` (verifikasi `X-Callback-Signature` HMAC-SHA256 atas body mentah, cek `total_amount`, idempotent) + `GET /api/orders/<id>/payment-status` (cek langsung ke Tripay). `PAID` → `dibayar`; `FAILED`/`REFUND` → `gagal` + stok kembali; `EXPIRED` → `kedaluwarsa`. |
 | 🛡️ **Keamanan** | Rate limit login per-IP *dan* per-email (lintas IP), password di-hash, validasi ketat, JWT secret env wajib (fail-secure), header keamanan + CSP, tanpa `debug`. |
 | 👑 **Admin** | Kelola produk & pesanan, audit log semua aktivitas (`/api/admin/audit-logs`). |
 | 🔍 **Produk** | Search, filter kategori & harga, pagination. |
@@ -92,8 +95,9 @@ Base URL: `https://tokoapi.meyzel.my.id` (preview) · lokal: `http://127.0.0.1:8
 | POST | `/api/checkout` | Bearer | Buat pesanan, kunci stok |
 | GET | `/api/orders` | Bearer | Pesanan saya |
 | GET | `/api/orders/<id>` | Bearer | Detail pesanan |
-| POST | `/api/orders/<id>/pay` | Bearer | Buat transaksi Midtrans Snap → `snap_token` |
-| POST | `/api/webhooks/midtrans` | — | Webhook Midtrans (`signature_key`) |
+| POST | `/api/orders/<id>/pay` | Bearer | Buat transaksi Tripay → `pay_code`/`qr_url`/`checkout_url` |
+| GET | `/api/orders/<id>/payment-status` | Bearer | Cek status transaksi Tripay |
+| POST | `/api/webhooks/tripay` | — | Webhook Tripay (`X-Callback-Signature`) |
 | GET | `/api/admin/orders` | Admin | Semua pesanan (`?status=`, `?page=&per_page=`) |
 | PUT | `/api/admin/orders/<id>` | Admin | Ubah status |
 | GET | `/api/admin/audit-logs` | Admin | Log aktivitas |
@@ -105,7 +109,8 @@ Transisi status admin: `menunggu_bayar → dibatalkan` (stok kembali) · `dibaya
 ```bash
 python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
 cp .env.example .env   # isi JWT_SECRET_KEY, SECRET_KEY, SIM_WEBHOOK_SECRET,
-                       # MIDTRANS_SERVER_KEY + MIDTRANS_CLIENT_KEY (dashboard Midtrans Sandbox)
+                       # TRIPAY_MERCHANT_CODE + TRIPAY_API_KEY + TRIPAY_PRIVATE_KEY
+                       # (dashboard Tripay Sandbox: API & Integrasi > Simulator > Merchant)
 
 ADMIN_EMAIL=admin@toko.local ADMIN_PASSWORD='YangKuat123' \
   ./venv/bin/flask --app wsgi seed-admin
@@ -117,7 +122,7 @@ ADMIN_EMAIL=admin@toko.local ADMIN_PASSWORD='YangKuat123' \
 ### Tes
 
 ```bash
-./venv/bin/python -m unittest discover -s tests -v   # 85 tes
+./venv/bin/python -m unittest discover -s tests -v   # 99 tes
 ```
 
 ## Struktur
@@ -131,7 +136,7 @@ tokoapi/                 # package aplikasi
   cli.py                # seed-admin + sweep-expired-orders
   templates/docs.html   # halaman dokumentasi
   static/docs.css
-tests/test_api.py       # 85 tes unittest
+tests/test_api.py       # 99 tes unittest
 wsgi.py                 # entry Gunicorn
 docs/                   # design doc + security review + bukti skill
 ```

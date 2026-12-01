@@ -12,10 +12,10 @@
     <p class="kicker">REST API &middot; Flask + SQLite</p>
     <h1>TokoAPI</h1>
     <p class="lede">API toko sederhana: akun, produk, keranjang, checkout,
-      dan pembayaran Midtrans (Sandbox). Semua harga dalam rupiah.</p>
-    <p class="sim">Pembayaran via Midtrans Sandbox &mdash; tanpa uang
+      dan pembayaran Tripay (Sandbox). Semua harga dalam rupiah.</p>
+    <p class="sim">Pembayaran via Tripay Sandbox &mdash; tanpa uang
       sungguhan. Mode production hanya bila
-      <code>MIDTRANS_IS_PRODUCTION=true</code>.</p>
+      <code>TRIPAY_IS_PRODUCTION=true</code>.</p>
     <ol class="flow" aria-label="Alur memakai API">
       <li><b>1</b><span>Daftar</span></li>
       <li><b>2</b><span>Login</span></li>
@@ -32,7 +32,7 @@
       <li>Daftar, lalu login dan salin <code>access_token</code>.</li>
       <li>Kirim token sebagai header
         <code>Authorization: Bearer &lt;token&gt;</code>.</li>
-      <li>Buat produk (admin), isi keranjang, checkout, lalu bayar via Midtrans Snap.</li>
+      <li>Buat produk (admin), isi keranjang, checkout, lalu bayar via Tripay.</li>
     </ol>
     <pre tabindex="0"><code>curl -X POST /api/auth/register -H 'Content-Type: application/json' \
   -d '{"email":"user@toko.local","password":"UserKuat123","name":"User"}'</code></pre>
@@ -68,8 +68,9 @@
       <li><span class="m post">POST</span><code>/api/checkout</code><span class="who">Login</span><span class="desc">Buat pesanan, kunci stok 30 menit</span></li>
       <li><span class="m get">GET</span><code>/api/orders</code><span class="who">Login</span><span class="desc">Pesanan saya</span></li>
       <li><span class="m get">GET</span><code>/api/orders/&lt;id&gt;</code><span class="who">Login</span><span class="desc">Detail pesanan</span></li>
-      <li><span class="m post">POST</span><code>/api/orders/&lt;id&gt;/pay</code><span class="who">Login</span><span class="desc">Buat transaksi Midtrans Snap, dapat snap_token</span></li>
-      <li><span class="m post">POST</span><code>/api/webhooks/midtrans</code><span class="who">Webhook</span><span class="desc">Notifikasi Midtrans, verifikasi signature_key</span></li>
+      <li><span class="m post">POST</span><code>/api/orders/&lt;id&gt;/pay</code><span class="who">Login</span><span class="desc">Buat transaksi Tripay, dapat pay_code / qr_url / checkout_url</span></li>
+      <li><span class="m post">POST</span><code>/api/orders/&lt;id&gt;/payment-status</code><span class="who">Login</span><span class="desc">Cek status transaksi Tripay, sinkronkan pesanan</span></li>
+      <li><span class="m post">POST</span><code>/api/webhooks/tripay</code><span class="who">Webhook</span><span class="desc">Notifikasi Tripay, verifikasi signature HMAC-SHA256</span></li>
     </ul>
     <h3>Admin</h3>
     <ul class="eps">
@@ -80,41 +81,61 @@
   </section>
 
   <section class="card">
-    <h2>Pembayaran Midtrans</h2>
+    <h2>Pembayaran Tripay</h2>
     <p>Alur: <code>POST /api/orders/&lt;id&gt;/pay</code> (login, pemilik
-      pesanan) membuat transaksi Snap dan mengembalikan
-      <code>snap_token</code> + <code>redirect_url</code>. Status akhir
-      pesanan ditentukan oleh notifikasi webhook Midtrans, bukan oleh
-      klik di halaman.</p>
+      pesanan, body <code>{"method": "QRIS2"}</code>) membuat transaksi
+      Tripay dan mengembalikan <code>reference</code> +
+      <code>pay_code</code> (VA/retail), <code>qr_url</code> (QRIS), atau
+      <code>checkout_url</code> (DANA/ShopeePay) beserta
+      <code>instructions</code>. Status akhir pesanan ditentukan oleh
+      notifikasi webhook Tripay, bukan oleh klik di halaman. Tombol
+      "Cek status" memakai <code>GET /api/orders/&lt;id&gt;/payment-status</code>
+      yang menanyakan Tripay langsung bila webhook terlewat.</p>
     <ul>
-      <li><code>MIDTRANS_SERVER_KEY</code> — key rahasia dari dashboard
-        Midtrans. Tanpa ini, endpoint pay dan webhook menjawab 503.</li>
-      <li><code>MIDTRANS_CLIENT_KEY</code> — key publik untuk memuat
-        Snap.js di storefront.</li>
-      <li><code>MIDTRANS_IS_PRODUCTION</code> — <code>false</code> =
-        Sandbox (<code>https://app.sandbox.midtrans.com</code>),
+      <li><code>TRIPAY_MERCHANT_CODE</code>, <code>TRIPAY_API_KEY</code>,
+        <code>TRIPAY_PRIVATE_KEY</code> — kredensial dari dashboard
+        Tripay (Sandbox: API &amp; Integrasi &gt; Simulator &gt; Merchant
+        &gt; Detail). API key + private key RAHASIA. Tanpa ketiganya,
+        endpoint pay, payment-status, dan webhook menjawab 503.</li>
+      <li><code>TRIPAY_IS_PRODUCTION</code> — <code>false</code> =
+        Sandbox (<code>https://tripay.co.id/api-sandbox</code>),
         <code>true</code> = Production
-        (<code>https://app.midtrans.com</code>).</li>
-      <li>Notification URL (tempel di dashboard Midtrans &gt; Settings &gt;
-        Payment &gt; Notification URL):
-        <code>https://tokoapi.meyzel.my.id/api/webhooks/midtrans</code></li>
-      <li><code>order_id</code> ke Midtrans berformat
+        (<code>https://tripay.co.id/api</code>).</li>
+      <li>Callback URL (dikirim di tiap transaksi; URL default merchant
+        bisa diisi sama di dashboard Tripay):
+        <code>https://tokoapi.meyzel.my.id/api/webhooks/tripay</code></li>
+      <li><code>merchant_ref</code> ke Tripay berformat
         <code>TOKO-&lt;id pesanan&gt;-&lt;unix timestamp&gt;</code> — unik
         tiap percobaan bayar, segmen tengah memetakan kembali ke pesanan.</li>
-      <li>Verifikasi webhook:
-        <code>signature_key = SHA512(order_id + status_code +
-        gross_amount + server_key)</code>; <code>gross_amount</code>
-        harus sama persis dengan total pesanan, kalau tidak ditolak.</li>
-      <li>Pemetaan status: <code>settlement</code>/<code>capture</code>
-        &rarr; dibayar; <code>pending</code> &rarr; tetap menunggu bayar;
-        <code>expire</code> &rarr; kedaluwarsa (stok kembali);
-        <code>cancel</code>/<code>deny</code>/<code>failure</code>
-        &rarr; gagal (stok kembali).</li>
+      <li>Signature create:
+        <code>HMAC-SHA256(merchant_code + merchant_ref + amount,
+        private_key)</code>.</li>
+      <li>Verifikasi webhook: header
+        <code>X-Callback-Signature = HMAC-SHA256(raw JSON body,
+        private_key)</code> (body mentah apa adanya) dan header
+        <code>X-Callback-Event</code> harus <code>payment_status</code>;
+        <code>total_amount</code> harus sama persis dengan total pesanan
+        + <code>fee_customer</code>, kalau tidak ditolak. Webhook
+        dibalas <code>{"success": true}</code> (Tripay mengulang tiap
+        2 menit, maks 3x, bila respons bukan itu).</li>
+      <li>Pemetaan status: <code>PAID</code> &rarr; dibayar;
+        <code>UNPAID</code> &rarr; tetap menunggu bayar;
+        <code>EXPIRED</code> &rarr; kedaluwarsa (stok kembali);
+        <code>FAILED</code>/<code>REFUND</code> &rarr; gagal
+        (stok kembali).</li>
+      <li>Channel yang ditawarkan: QRIS (QRIS2), VA BCA/BRI/BNI/Mandiri/
+        Permata, DANA, ShopeePay, Alfamart, Indomaret. Catatan: GoPay
+        dihapus 2026-12-01 — Tripay menolaknya live ("Payment method is
+        not exists!"); OVO dihapus 2026-12-01 — Tripay mewajibkan nomor
+        HP pelanggan yang tidak kami simpan (pengguna OVO tetap bisa
+        bayar lewat QRIS). Batas waktu bayar 30 menit (kunci stok),
+        kecuali BRIVA/Mandiri VA/Permata VA/Alfamart: 60 menit (minimum
+        channel menurut docs Tripay).</li>
       <li>Notifikasi duplikat diabaikan (idempotent): pesanan yang sudah
-        final tidak berubah lagi, webhook tetap dibalas 200.</li>
-      <li>Pesanan yang sudah kedaluwarsa sebelum notifikasi settlement
-        tiba tidak lagi bisa dibayar — pembayaran telat itu diabaikan
-        dan perlu rekonsiliasi manual di dashboard Midtrans.</li>
+        final tidak berubah lagi, webhook tetap dibalas sukses.</li>
+      <li>Pesanan yang sudah kedaluwarsa sebelum notifikasi PAID tiba
+        tidak lagi bisa dibayar — pembayaran telat itu diabaikan dan
+        perlu rekonsiliasi manual di dashboard Tripay.</li>
     </ul>
   </section>
 
@@ -128,6 +149,6 @@
     </ul>
   </section>
 </main>
-<footer class="wrap"><p>TokoAPI &mdash; preview. Pembayaran Midtrans Sandbox.</p></footer>
+<footer class="wrap"><p>TokoAPI &mdash; preview. Pembayaran Tripay Sandbox.</p></footer>
 </body>
 </html>

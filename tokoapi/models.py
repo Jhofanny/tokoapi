@@ -66,8 +66,12 @@ class Order(db.Model):
     status = db.Column(db.String(30), nullable=False, default="menunggu_bayar")
     # menunggu_bayar | dibayar | gagal | kedaluwarsa | dibatalkan | dikirim | selesai
     total = db.Column(db.Integer, nullable=False, default=0)
-    payment = db.Column(db.String(20), nullable=False, default="MIDTRANS")
+    payment = db.Column(db.String(20), nullable=False, default="TRIPAY")
     payment_note = db.Column(db.String(255), nullable=True, default="")
+    # Referensi + channel Tripay dari percobaan bayar terakhir
+    # (reference mis. "T0001000000000000006", method mis. "QRIS").
+    payment_ref = db.Column(db.String(60), nullable=True, default="")
+    payment_method = db.Column(db.String(20), nullable=True, default="")
     expires_at = db.Column(db.DateTime, nullable=True)
     created_at = db.Column(db.DateTime, nullable=False, default=_now)
     items = db.relationship("OrderItem", backref="order",
@@ -78,6 +82,8 @@ class Order(db.Model):
                 "status": self.status, "total": self.total,
                 "payment": self.payment,
                 "payment_note": self.payment_note or "",
+                "payment_ref": self.payment_ref or "",
+                "payment_method": self.payment_method or "",
                 "expires_at": self.expires_at.isoformat() if self.expires_at else None,
                 "created_at": self.created_at.isoformat() if self.created_at else None,
                 "items": [i.to_dict() for i in self.items]}

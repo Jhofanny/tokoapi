@@ -4,6 +4,7 @@ Dijalankan: python -m unittest discover -s tests -v
 Setiap tes memakai DB SQLite in-memory + secret test eksplisit.
 """
 import hashlib
+import hmac
 import json
 import os
 import time
@@ -23,18 +24,54 @@ def _h(token):
     return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
 
-# Server key Midtrans PALSU (hanya untuk menghitung signature_key di tes;
-# panggilan HTTP ke Midtrans selalu di-mock, tidak pernah ke internet).
-MIDTRANS_TEST_KEY = "test-midtrans-server-key-1234567890"
+# Kredensial Tripay PALSU (hanya untuk menghitung signature di tes;
+# panggilan HTTP ke Tripay selalu di-mock, tidak pernah ke internet).
+TRIPAY_TEST_MERCHANT_CODE = "T0001"
+TRIPAY_TEST_API_KEY = "test-tripay-api-key-1234567890"
+TRIPAY_TEST_PRIVATE_KEY = "test-tripay-private-key-1234567890"
 
 
-def _sig_midtrans(order_id, status_code="200", gross_amount="90000.00"):
-    raw = f"{order_id}{status_code}{gross_amount}{MIDTRANS_TEST_KEY}"
-    return hashlib.sha512(raw.encode()).hexdigest()
+def _sig_tripay_callback(raw_bytes):
+    """Signature webhook Tripay: HMAC-SHA256(raw body, private_key)."""
+    return hmac.new(TRIPAY_TEST_PRIVATE_KEY.encode("utf-8"), raw_bytes,
+                    hashlib.sha256).hexdigest()
 
 
-class _FakeSnapResponse:
-    """Respons palsu urlopen untuk Snap: mendukung with + read()."""
+def _tripay_create_envelope(**overrides):
+    """Envelope sukses POST /transaction/create (bentuk sesuai docs
+    resmi Tripay) untuk respons palsu urlopen."""
+    data = {
+        "reference": "T0001000000000000006",
+        "merchant_ref": "TOKO-1-123",
+        "payment_method": "QRIS2",
+        "payment_name": "QRIS2",
+        "amount": 90000,
+        "fee_merchant": 1380,
+        "fee_customer": 0,
+        "total_fee": 1380,
+        "amount_received": 88620,
+        "pay_code": None,
+        "pay_url": None,
+        "checkout_url":
+            "https://tripay.co.id/checkout/T0001000000000000006",
+        "status": "UNPAID",
+        "expired_time": int(time.time()) + 1800,
+        "instructions": [
+            {"title": "Cara bayar",
+             "steps": ["Buka aplikasi pembayaran apa saja",
+                       "Scan kode QR di atas",
+                       "Periksa nominal Rp90.000 lalu bayar"]}],
+        "qr_string": "00020101021226570011ID.DANA.WWW0118936009153150123456"
+                     "020915015678905303UMI5204541453033605405900005802ID"
+                     "5914TokoAPI Store6007Jakarta61051016062070703A016304ABCD",
+        "qr_url": "https://tripay.co.id/qr/T0001000000000000006",
+    }
+    data.update(overrides)
+    return {"success": True, "message": "", "data": data}
+
+
+class _FakeTripayResponse:
+    """Respons palsu urlopen untuk Tripay: mendukung with + read()."""
 
     def __init__(self, payload):
         self._body = json.dumps(payload).encode()
@@ -49,6 +86,22 @@ class _FakeSnapResponse:
         return False
 
 
+class _CaptureUrlopen:
+    """Mock urlopen yang merekam Request terakhir (untuk memeriksa
+    payload yang dikirim ke Tripay) lalu mengembalikan respons palsu."""
+
+    def __init__(self, payload):
+        self.payload = payload
+        self.request = None
+
+    def __call__(self, req, timeout=None):
+        self.request = req
+        return _FakeTripayResponse(self.payload)
+
+    def body(self):
+        return json.loads(self.request.data.decode("utf-8"))
+
+
 class TokoAPITestCase(unittest.TestCase):
     def setUp(self):
         self.app = create_app({
@@ -57,7 +110,9 @@ class TokoAPITestCase(unittest.TestCase):
             "JWT_SECRET_KEY": "test-secret-yang-cukup-panjang-123456",
             "SECRET_KEY": "test-secret-key-123456",
             "SIM_WEBHOOK_SECRET": "webhook-test-secret",
-            "MIDTRANS_SERVER_KEY": MIDTRANS_TEST_KEY,
+            "TRIPAY_MERCHANT_CODE": TRIPAY_TEST_MERCHANT_CODE,
+            "TRIPAY_API_KEY": TRIPAY_TEST_API_KEY,
+            "TRIPAY_PRIVATE_KEY": TRIPAY_TEST_PRIVATE_KEY,
             "RATE_LIMIT_LOGIN": 5,
         })
         self.client = self.app.test_client()
@@ -104,18 +159,6 @@ class TokoAPITestCase(unittest.TestCase):
     def _checkout(self, token):
         return self.client.post("/api/checkout", json={},
                                 headers=_h(token))
-
-    def _midtrans_order_id(self, order_id):
-        return f"TOKO-{order_id}-{int(time.time())}"
-
-    def _midtrans_webhook(self, midtrans_order_id, tx_status,
-                          gross_amount="90000.00", status_code="200"):
-        return self.client.post("/api/webhooks/midtrans", json={
-            "order_id": midtrans_order_id, "status_code": status_code,
-            "gross_amount": gross_amount,
-            "signature_key": _sig_midtrans(
-                midtrans_order_id, status_code, gross_amount),
-            "transaction_status": tx_status})
 
     # -- 1. config fail-secure ----------------------------------------
     def test_missing_jwt_secret_raises_in_production(self):
@@ -315,7 +358,7 @@ class TokoAPITestCase(unittest.TestCase):
         body = r.get_json()
         self.assertEqual(body["status"], "menunggu_bayar")
         self.assertEqual(body["total"], 90000)
-        self.assertEqual(body["payment"], "MIDTRANS")
+        self.assertEqual(body["payment"], "TRIPAY")
         with self.app.app_context():
             prod = db.session.get(Product, p["id"])
             self.assertEqual(prod.stock, 8)  # dikunci saat checkout
@@ -338,44 +381,170 @@ class TokoAPITestCase(unittest.TestCase):
         with self.app.app_context():
             self.assertEqual(db.session.get(Product, p["id"]).stock, 0)
 
-    # -- 6. bayar Midtrans + webhook --------------------------------------
-    def _paid_order_setup(self):
+    # -- 6. bayar Tripay + webhook --------------------------------------
+    def _paid_order_setup(self, price=45000, qty=2, stock=10, sku="SKU-1"):
         token = self._user_token()
-        p = self._mk_product(stock=10, price=45000)
-        self._add_cart(token, p["id"], 2)
+        p = self._mk_product(stock=stock, price=price, sku=sku)
+        self._add_cart(token, p["id"], qty)
         order = self._checkout(token).get_json()
         return token, p, order
 
-    def test_pay_ok_returns_snap_token(self):
+    def _tripay_ref(self, order_id):
+        return f"TOKO-{order_id}-{int(time.time())}"
+
+    def _pay(self, token, order_id, method="QRIS2"):
+        return self.client.post(f"/api/orders/{order_id}/pay",
+                                json={"method": method}, headers=_h(token))
+
+    def _tripay_webhook_raw(self, payload, event="payment_status",
+                            signature=None):
+        # Signature dihitung atas byte mentah yang persis dikirim
+        # (seperti Tripay asli) — BUKAN json.dumps ulang di server.
+        raw = json.dumps(payload).encode("utf-8")
+        sig = (signature if signature is not None
+               else _sig_tripay_callback(raw))
+        return self.client.post(
+            "/api/webhooks/tripay", data=raw,
+            content_type="application/json",
+            headers={"X-Callback-Signature": sig,
+                     "X-Callback-Event": event})
+
+    def _tripay_webhook(self, merchant_ref, tx_status, total_amount=90000,
+                        fee_customer=0, event="payment_status"):
+        payload = {
+            "reference": "T0001000000000000006",
+            "merchant_ref": merchant_ref,
+            "payment_method": "BRI Virtual Account",
+            "payment_method_code": "BRIVA",
+            "total_amount": total_amount,
+            "fee_merchant": 4250,
+            "fee_customer": fee_customer,
+            "total_fee": 4250 + fee_customer,
+            "amount_received": total_amount - 4250,
+            "is_closed_payment": 1,
+            "status": tx_status,
+            "paid_at": 1700000000 if tx_status == "PAID" else None,
+            "note": None,
+        }
+        return self._tripay_webhook_raw(payload, event=event)
+
+    def test_pay_ok_returns_qris_instructions(self):
         token, p, order = self._paid_order_setup()
-        fake = _FakeSnapResponse({
-            "token": "SNAP-TOKEN-123",
-            "redirect_url": "https://app.sandbox.midtrans.com/snap/v2/vtweb/SNAP-TOKEN-123"})
+        fake = _FakeTripayResponse(_tripay_create_envelope())
         with patch("urllib.request.urlopen", return_value=fake):
-            r = self.client.post(f"/api/orders/{order['id']}/pay",
-                                 headers=_h(token))
+            r = self._pay(token, order["id"], "QRIS2")
         self.assertEqual(r.status_code, 200)
         body = r.get_json()
-        self.assertEqual(body["snap_token"], "SNAP-TOKEN-123")
-        self.assertEqual(
-            body["redirect_url"],
-            "https://app.sandbox.midtrans.com/snap/v2/vtweb/SNAP-TOKEN-123")
+        self.assertEqual(body["reference"], "T0001000000000000006")
+        self.assertEqual(body["method"], "QRIS2")
+        self.assertEqual(body["qr_url"],
+                         "https://tripay.co.id/qr/T0001000000000000006")
+        self.assertEqual(body["instructions"][0]["title"], "Cara bayar")
+        self.assertEqual(body["amount"], 90000)
         with self.app.app_context():
             o = db.session.get(Order, order["id"])
             self.assertEqual(o.status, "menunggu_bayar")
-            self.assertEqual(o.payment, "MIDTRANS")
+            self.assertEqual(o.payment, "TRIPAY")
+            self.assertEqual(o.payment_method, "QRIS2")
+            self.assertEqual(o.payment_ref, "T0001000000000000006")
+
+    def test_pay_ok_returns_va_pay_code(self):
+        token, p, order = self._paid_order_setup()
+        fake = _FakeTripayResponse(_tripay_create_envelope(
+            payment_method="BRIVA", payment_name="BRI Virtual Account",
+            pay_code="57585748548596587", qr_url=None, qr_string=None))
+        with patch("urllib.request.urlopen", return_value=fake):
+            r = self._pay(token, order["id"], "BRIVA")
+        self.assertEqual(r.status_code, 200)
+        body = r.get_json()
+        self.assertEqual(body["pay_code"], "57585748548596587")
+        self.assertEqual(body["payment_name"], "BRI Virtual Account")
+        self.assertIsNone(body["qr_url"])
+
+    def test_pay_ok_redirect_returns_checkout_url(self):
+        token, p, order = self._paid_order_setup()
+        fake = _FakeTripayResponse(_tripay_create_envelope(
+            payment_method="DANA", payment_name="DANA",
+            pay_code=None, qr_url=None, qr_string=None))
+        with patch("urllib.request.urlopen", return_value=fake):
+            r = self._pay(token, order["id"], "DANA")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(
+            r.get_json()["checkout_url"],
+            "https://tripay.co.id/checkout/T0001000000000000006")
+
+    def test_pay_removed_methods_400(self):
+        # GOPAY + OVO dihapus 2026-12-01 setelah terbukti gagal live:
+        # Tripay menolak GOPAY ("Payment method is not exists!") dan
+        # OVO butuh nomor HP yang tidak kami simpan.
+        for method in ("GOPAY", "OVO"):
+            token, p, order = self._paid_order_setup(sku=f"SKU-{method}")
+            r = self._pay(token, order["id"], method)
+            self.assertEqual(r.status_code, 400, method)
+
+    def test_pay_unknown_method_400(self):
+        token, p, order = self._paid_order_setup()
+        r = self._pay(token, order["id"], "LINKAJA")
+        self.assertEqual(r.status_code, 400)
+        r = self._pay(token, order["id"], "TIDAK-ADA")
+        self.assertEqual(r.status_code, 400)
+
+    def test_pay_below_min_amount_400(self):
+        # BRIVA min Rp10.000 — pesanan Rp5.000 ditolak sebelum Tripay.
+        token, p, order = self._paid_order_setup(price=5000, qty=1)
+        r = self._pay(token, order["id"], "BRIVA")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("Rp10.000", r.get_json()["error"])
+
+    def test_pay_qris_below_va_min_ok(self):
+        # QRIS min Rp1.000 — pesanan Rp5.000 lolos.
+        token, p, order = self._paid_order_setup(price=5000, qty=1)
+        fake = _FakeTripayResponse(_tripay_create_envelope(amount=5000))
+        with patch("urllib.request.urlopen", return_value=fake):
+            r = self._pay(token, order["id"], "QRIS2")
+        self.assertEqual(r.status_code, 200)
+
+    def test_pay_alfamart_expiry_60_min(self):
+        # ALFAMART menolak expired_time < 60 menit (docs Tripay).
+        token, p, order = self._paid_order_setup()
+        cap = _CaptureUrlopen(_tripay_create_envelope(
+            payment_method="ALFAMART", payment_name="Alfamart"))
+        with patch("urllib.request.urlopen", cap):
+            r = self._pay(token, order["id"], "ALFAMART")
+        self.assertEqual(r.status_code, 200)
+        sent = cap.body()
+        self.assertEqual(sent["method"], "ALFAMART")
+        now = int(time.time())
+        self.assertGreaterEqual(sent["expired_time"], now + 55 * 60)
+        self.assertLessEqual(sent["expired_time"], now + 65 * 60)
+        # Signature terkirim = HMAC(merchant_code + ref + amount).
+        expect = hmac.new(
+            TRIPAY_TEST_PRIVATE_KEY.encode(),
+            f"{TRIPAY_TEST_MERCHANT_CODE}{sent['merchant_ref']}90000"
+            .encode(), hashlib.sha256).hexdigest()
+        self.assertEqual(sent["signature"], expect)
+
+    def test_pay_qris_expiry_30_min(self):
+        token, p, order = self._paid_order_setup()
+        cap = _CaptureUrlopen(_tripay_create_envelope())
+        with patch("urllib.request.urlopen", cap):
+            r = self._pay(token, order["id"], "QRIS2")
+        self.assertEqual(r.status_code, 200)
+        now = int(time.time())
+        self.assertGreaterEqual(cap.body()["expired_time"], now + 29 * 60)
+        self.assertLessEqual(cap.body()["expired_time"], now + 31 * 60)
 
     def test_pay_without_login_401(self):
         token, p, order = self._paid_order_setup()
-        r = self.client.post(f"/api/orders/{order['id']}/pay")
+        r = self.client.post(f"/api/orders/{order['id']}/pay",
+                             json={"method": "QRIS2"})
         self.assertEqual(r.status_code, 401)
 
     def test_pay_other_users_order_403(self):
         token, p, order = self._paid_order_setup()
         self._register(email="lain@toko.local")
         t2 = self._login("lain@toko.local", "UserKuat123")
-        r = self.client.post(f"/api/orders/{order['id']}/pay",
-                             headers=_h(t2))
+        r = self._pay(t2, order["id"], "QRIS2")
         self.assertEqual(r.status_code, 403)
 
     def test_pay_expired_order_410(self):
@@ -384,51 +553,44 @@ class TokoAPITestCase(unittest.TestCase):
             o = db.session.get(Order, order["id"])
             o.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
             db.session.commit()
-        r = self.client.post(f"/api/orders/{order['id']}/pay",
-                             headers=_h(token))
+        r = self._pay(token, order["id"], "QRIS2")
         self.assertEqual(r.status_code, 410)
         self.assertEqual(r.get_json()["status"], "kedaluwarsa")
         with self.app.app_context():
             self.assertEqual(db.session.get(Product, p["id"]).stock, 10)
 
     def test_pay_twice_allowed_retry_then_409_after_paid(self):
-        # Bayar dua kali sebelum lunas = coba lagi (token baru), bukan
-        # error: pengguna boleh menutup popup Snap lalu bayar ulang.
+        # Bayar dua kali sebelum lunas = coba lagi (transaksi baru),
+        # bukan error: pengguna boleh ganti metode lalu bayar ulang.
         token, p, order = self._paid_order_setup()
-        fake = _FakeSnapResponse({"token": "T1",
-                                  "redirect_url": "https://x/1"})
+        fake = _FakeTripayResponse(_tripay_create_envelope())
         with patch("urllib.request.urlopen", return_value=fake):
-            self.assertEqual(self.client.post(
-                f"/api/orders/{order['id']}/pay",
-                headers=_h(token)).status_code, 200)
-            self.assertEqual(self.client.post(
-                f"/api/orders/{order['id']}/pay",
-                headers=_h(token)).status_code, 200)
-        # Setelah webhook settlement, bayar lagi -> 409.
-        mid = self._midtrans_order_id(order["id"])
+            self.assertEqual(self._pay(token, order["id"], "QRIS2")
+                             .status_code, 200)
+            self.assertEqual(self._pay(token, order["id"], "BRIVA")
+                             .status_code, 200)
+        # Setelah webhook PAID, bayar lagi -> 409.
+        ref = self._tripay_ref(order["id"])
         self.assertEqual(
-            self._midtrans_webhook(mid, "settlement").status_code, 200)
+            self._tripay_webhook(ref, "PAID").status_code, 200)
         with patch("urllib.request.urlopen", return_value=fake):
-            r = self.client.post(f"/api/orders/{order['id']}/pay",
-                                 headers=_h(token))
+            r = self._pay(token, order["id"], "QRIS2")
         self.assertEqual(r.status_code, 409)
 
-    def test_pay_midtrans_error_502(self):
+    def test_pay_tripay_error_502(self):
         token, p, order = self._paid_order_setup()
         err = urllib.error.HTTPError(
-            "https://app.sandbox.midtrans.com/snap/v1/transactions",
+            "https://tripay.co.id/api-sandbox/transaction/create",
             401, "Unauthorized", {}, None)
         with patch("urllib.request.urlopen", side_effect=err):
-            r = self.client.post(f"/api/orders/{order['id']}/pay",
-                                 headers=_h(token))
+            r = self._pay(token, order["id"], "QRIS2")
         self.assertEqual(r.status_code, 502)
 
-    def test_pay_without_server_key_503(self):
+    def test_pay_without_keys_503(self):
         app2 = create_app({"TESTING": True,
                            "SQLALCHEMY_DATABASE_URI": "sqlite://",
                            "JWT_SECRET_KEY": "test-secret-yang-cukup-panjang-123456",
-                           "SECRET_KEY": "test-secret-key-123456",
-                           "MIDTRANS_SERVER_KEY": None})
+                           "SECRET_KEY": "test-secret-key-123456"})
         c2 = app2.test_client()
         with app2.app_context():
             db.create_all()
@@ -439,138 +601,233 @@ class TokoAPITestCase(unittest.TestCase):
         r = c2.post("/api/auth/login", json={
             "email": "u@toko.local", "password": "UserKuat123"})
         tok = r.get_json()["access_token"]
-        r = c2.post("/api/orders/1/pay", headers=_h(tok))
+        r = c2.post("/api/orders/1/pay", json={"method": "QRIS2"},
+                    headers=_h(tok))
         self.assertEqual(r.status_code, 503)
 
-    def test_webhook_settlement_marks_paid(self):
+    def test_webhook_paid_marks_paid(self):
         token, p, order = self._paid_order_setup()
-        mid = self._midtrans_order_id(order["id"])
-        r = self._midtrans_webhook(mid, "settlement")
+        ref = self._tripay_ref(order["id"])
+        r = self._tripay_webhook(ref, "PAID")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json()["status"], "dibayar")
-        self.assertIn("Midtrans", r.get_json()["payment_note"])
+        self.assertTrue(r.get_json()["success"])
+        self.assertEqual(r.get_json()["order"]["status"], "dibayar")
+        self.assertIn("Tripay", r.get_json()["order"]["payment_note"])
         with self.app.app_context():
             self.assertEqual(db.session.get(Product, p["id"]).stock, 8)
 
-    def test_webhook_capture_marks_paid(self):
+    def test_webhook_unpaid_keeps_waiting(self):
         token, p, order = self._paid_order_setup()
-        mid = self._midtrans_order_id(order["id"])
-        r = self._midtrans_webhook(mid, "capture")
+        ref = self._tripay_ref(order["id"])
+        r = self._tripay_webhook(ref, "UNPAID")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json()["status"], "dibayar")
-
-    def test_webhook_pending_keeps_waiting(self):
-        token, p, order = self._paid_order_setup()
-        mid = self._midtrans_order_id(order["id"])
-        r = self._midtrans_webhook(mid, "pending")
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json()["status"], "menunggu_bayar")
+        self.assertEqual(r.get_json()["order"]["status"], "menunggu_bayar")
         with self.app.app_context():
             self.assertEqual(db.session.get(Product, p["id"]).stock, 8)
 
-    def test_webhook_expire_restores_stock(self):
+    def test_webhook_expired_restores_stock(self):
         token, p, order = self._paid_order_setup()
-        mid = self._midtrans_order_id(order["id"])
-        r = self._midtrans_webhook(mid, "expire")
+        ref = self._tripay_ref(order["id"])
+        r = self._tripay_webhook(ref, "EXPIRED")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json()["status"], "kedaluwarsa")
+        self.assertEqual(r.get_json()["order"]["status"], "kedaluwarsa")
         with self.app.app_context():
             self.assertEqual(db.session.get(Product, p["id"]).stock, 10)
 
-    def test_webhook_cancel_restores_stock(self):
+    def test_webhook_failed_restores_stock(self):
         token, p, order = self._paid_order_setup()
-        mid = self._midtrans_order_id(order["id"])
-        r = self._midtrans_webhook(mid, "cancel")
+        ref = self._tripay_ref(order["id"])
+        r = self._tripay_webhook(ref, "FAILED")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json()["status"], "gagal")
+        self.assertEqual(r.get_json()["order"]["status"], "gagal")
+        with self.app.app_context():
+            self.assertEqual(db.session.get(Product, p["id"]).stock, 10)
+
+    def test_webhook_refund_restores_stock(self):
+        token, p, order = self._paid_order_setup()
+        ref = self._tripay_ref(order["id"])
+        r = self._tripay_webhook(ref, "REFUND")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["order"]["status"], "gagal")
         with self.app.app_context():
             self.assertEqual(db.session.get(Product, p["id"]).stock, 10)
 
     def test_webhook_wrong_signature_403(self):
         token, p, order = self._paid_order_setup()
-        mid = self._midtrans_order_id(order["id"])
-        r = self.client.post("/api/webhooks/midtrans", json={
-            "order_id": mid, "status_code": "200",
-            "gross_amount": "90000.00",
-            "signature_key": "0" * 128,
-            "transaction_status": "settlement"})
+        ref = self._tripay_ref(order["id"])
+        r = self._tripay_webhook_raw(
+            {"reference": "T0001000000000000006", "merchant_ref": ref,
+             "total_amount": 90000, "fee_customer": 0, "status": "PAID"},
+            signature="0" * 64)
         self.assertEqual(r.status_code, 403)
+        with self.app.app_context():
+            self.assertEqual(db.session.get(Order, order["id"]).status,
+                             "menunggu_bayar")
+
+    def test_webhook_wrong_event_400(self):
+        token, p, order = self._paid_order_setup()
+        ref = self._tripay_ref(order["id"])
+        r = self._tripay_webhook(ref, "PAID", event="refund_status")
+        self.assertEqual(r.status_code, 400)
         with self.app.app_context():
             self.assertEqual(db.session.get(Order, order["id"]).status,
                              "menunggu_bayar")
 
     def test_webhook_wrong_amount_400(self):
         token, p, order = self._paid_order_setup()
-        mid = self._midtrans_order_id(order["id"])
+        ref = self._tripay_ref(order["id"])
         # Signature VALID untuk jumlah yang salah — server harus menolak
         # karena jumlah tidak cocok dengan total pesanan.
-        r = self._midtrans_webhook(mid, "settlement", gross_amount="1.00")
+        r = self._tripay_webhook(ref, "PAID", total_amount=1)
         self.assertEqual(r.status_code, 400)
         with self.app.app_context():
             self.assertEqual(db.session.get(Order, order["id"]).status,
                              "menunggu_bayar")
 
+    def test_webhook_amount_with_fee_customer_ok(self):
+        # total_amount = total pesanan + fee pelanggan (bila biaya
+        # dibebankan ke pelanggan) tetap diterima.
+        token, p, order = self._paid_order_setup()
+        ref = self._tripay_ref(order["id"])
+        r = self._tripay_webhook(ref, "PAID", total_amount=91500,
+                                 fee_customer=1500)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["order"]["status"], "dibayar")
+
     def test_webhook_duplicate_ignored(self):
         token, p, order = self._paid_order_setup()
-        mid = self._midtrans_order_id(order["id"])
-        r = self._midtrans_webhook(mid, "cancel")
+        ref = self._tripay_ref(order["id"])
+        r = self._tripay_webhook(ref, "FAILED")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json()["status"], "gagal")
+        self.assertEqual(r.get_json()["order"]["status"], "gagal")
         # Notifikasi duplikat: tetap 200, stok TIDAK kembali dua kali.
-        r = self._midtrans_webhook(mid, "cancel")
+        r = self._tripay_webhook(ref, "FAILED")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json()["status"], "gagal")
+        self.assertEqual(r.get_json()["order"]["status"], "gagal")
         with self.app.app_context():
             self.assertEqual(db.session.get(Product, p["id"]).stock, 10)
 
-    def test_webhook_duplicate_settlement_ignored(self):
+    def test_webhook_duplicate_paid_ignored(self):
         token, p, order = self._paid_order_setup()
-        mid = self._midtrans_order_id(order["id"])
+        ref = self._tripay_ref(order["id"])
         self.assertEqual(
-            self._midtrans_webhook(mid, "settlement").status_code, 200)
-        r = self._midtrans_webhook(mid, "settlement")
+            self._tripay_webhook(ref, "PAID").status_code, 200)
+        r = self._tripay_webhook(ref, "PAID")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json()["status"], "dibayar")
+        self.assertEqual(r.get_json()["order"]["status"], "dibayar")
 
     def test_webhook_unknown_status_400(self):
         token, p, order = self._paid_order_setup()
-        mid = self._midtrans_order_id(order["id"])
-        r = self._midtrans_webhook(mid, "weird")
+        ref = self._tripay_ref(order["id"])
+        r = self._tripay_webhook(ref, "WEIRD")
         self.assertEqual(r.status_code, 400)
 
-    def test_webhook_malformed_order_id_400(self):
+    def test_webhook_malformed_merchant_ref_400(self):
         # Signature VALID untuk string ini — server harus menolak karena
-        # format order_id bukan TOKO-<id>-<ts>.
-        r = self._midtrans_webhook("bukan-format", "settlement")
+        # format merchant_ref bukan TOKO-<id>-<ts>.
+        r = self._tripay_webhook("bukan-format", "PAID")
         self.assertEqual(r.status_code, 400)
 
-    def test_webhook_without_server_key_503(self):
+    def test_webhook_without_private_key_503(self):
         app2 = create_app({"TESTING": True,
                            "SQLALCHEMY_DATABASE_URI": "sqlite://",
                            "JWT_SECRET_KEY": "test-secret-yang-cukup-panjang-123456",
-                           "SECRET_KEY": "test-secret-key-123456",
-                           "MIDTRANS_SERVER_KEY": None})
+                           "SECRET_KEY": "test-secret-key-123456"})
         c2 = app2.test_client()
         with app2.app_context():
             db.create_all()
-        r = c2.post("/api/webhooks/midtrans", json={
-            "order_id": "TOKO-1-123", "status_code": "200",
-            "gross_amount": "90000.00", "signature_key": "x" * 128,
-            "transaction_status": "settlement"})
+        r = c2.post("/api/webhooks/tripay", data=b"{}",
+                    content_type="application/json",
+                    headers={"X-Callback-Signature": "x" * 64,
+                             "X-Callback-Event": "payment_status"})
         self.assertEqual(r.status_code, 503)
 
-    def test_list_my_orders(self):
+    def test_payment_status_paid_syncs_order(self):
         token, p, order = self._paid_order_setup()
-        r = self.client.get("/api/orders", headers=_h(token))
+        fake = _FakeTripayResponse(_tripay_create_envelope())
+        with patch("urllib.request.urlopen", return_value=fake):
+            self.assertEqual(self._pay(token, order["id"], "QRIS2")
+                             .status_code, 200)
+        detail = {"success": True, "message": "", "data": {
+            "reference": "T0001000000000000006",
+            "merchant_ref": "TOKO-1-123",
+            "payment_method": "QRIS2", "payment_name": "QRIS2",
+            "amount": 90000, "status": "PAID"}}
+        with patch("urllib.request.urlopen",
+                   return_value=_FakeTripayResponse(detail)):
+            r = self.client.get(
+                f"/api/orders/{order['id']}/payment-status",
+                headers=_h(token))
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(len(r.get_json()["items"]), 1)
+        self.assertEqual(r.get_json()["tripay_status"], "PAID")
+        self.assertEqual(r.get_json()["order"]["status"], "dibayar")
+
+    def test_payment_status_unpaid_keeps_waiting(self):
+        token, p, order = self._paid_order_setup()
+        fake = _FakeTripayResponse(_tripay_create_envelope())
+        with patch("urllib.request.urlopen", return_value=fake):
+            self.assertEqual(self._pay(token, order["id"], "QRIS2")
+                             .status_code, 200)
+        detail = {"success": True, "message": "", "data": {
+            "reference": "T0001000000000000006", "status": "UNPAID"}}
+        with patch("urllib.request.urlopen",
+                   return_value=_FakeTripayResponse(detail)):
+            r = self.client.get(
+                f"/api/orders/{order['id']}/payment-status",
+                headers=_h(token))
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["order"]["status"], "menunggu_bayar")
+
+    def test_payment_status_without_ref_400(self):
+        token, p, order = self._paid_order_setup()
+        r = self.client.get(f"/api/orders/{order['id']}/payment-status",
+                            headers=_h(token))
+        self.assertEqual(r.status_code, 400)
+
+    def test_payment_status_other_user_403(self):
+        token, p, order = self._paid_order_setup()
+        self._register(email="lain@toko.local")
+        t2 = self._login("lain@toko.local", "UserKuat123")
+        r = self.client.get(f"/api/orders/{order['id']}/payment-status",
+                            headers=_h(t2))
+        self.assertEqual(r.status_code, 403)
+
+    def test_payment_status_tripay_error_502(self):
+        token, p, order = self._paid_order_setup()
+        fake = _FakeTripayResponse(_tripay_create_envelope())
+        with patch("urllib.request.urlopen", return_value=fake):
+            self.assertEqual(self._pay(token, order["id"], "QRIS2")
+                             .status_code, 200)
+        err = urllib.error.HTTPError(
+            "https://tripay.co.id/api-sandbox/transaction/detail",
+            500, "Server Error", {}, None)
+        with patch("urllib.request.urlopen", side_effect=err):
+            r = self.client.get(
+                f"/api/orders/{order['id']}/payment-status",
+                headers=_h(token))
+        self.assertEqual(r.status_code, 502)
+
+    def test_payment_status_already_paid_skips_tripay(self):
+        token, p, order = self._paid_order_setup()
+        ref = self._tripay_ref(order["id"])
+        self.assertEqual(
+            self._tripay_webhook(ref, "PAID").status_code, 200)
+        # Tripay TIDAK boleh dipanggil lagi — pesanan sudah final.
+        with patch("urllib.request.urlopen",
+                   side_effect=AssertionError("tidak boleh dipanggil")):
+            r = self.client.get(
+                f"/api/orders/{order['id']}/payment-status",
+                headers=_h(token))
+        self.assertEqual(r.status_code, 200)
+        self.assertIsNone(r.get_json()["tripay_status"])
+        self.assertEqual(r.get_json()["order"]["status"], "dibayar")
 
     # -- 7. admin pesanan + audit log --------------------------------------
     def test_admin_list_orders_and_change_status(self):
         token, p, order = self._paid_order_setup()
-        mid = self._midtrans_order_id(order["id"])
+        ref = self._tripay_ref(order["id"])
         self.assertEqual(
-            self._midtrans_webhook(mid, "settlement").status_code, 200)
+            self._tripay_webhook(ref, "PAID").status_code, 200)
         r = self.client.get("/api/admin/orders",
                             headers=_h(self.admin_token))
         self.assertEqual(r.status_code, 200)
@@ -593,9 +850,9 @@ class TokoAPITestCase(unittest.TestCase):
 
     def test_audit_log_records_admin_and_payment(self):
         token, p, order = self._paid_order_setup()
-        mid = self._midtrans_order_id(order["id"])
+        ref = self._tripay_ref(order["id"])
         self.assertEqual(
-            self._midtrans_webhook(mid, "settlement").status_code, 200)
+            self._tripay_webhook(ref, "PAID").status_code, 200)
         self.client.put(f"/api/admin/orders/{order['id']}",
                         json={"status": "dikirim"},
                         headers=_h(self.admin_token))
@@ -604,13 +861,13 @@ class TokoAPITestCase(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         actions = [e["action"] for e in r.get_json()["items"]]
         self.assertIn("order.status", actions)
-        self.assertIn("order.paid_midtrans", actions)
+        self.assertIn("order.paid_tripay", actions)
 
     # -- 8. docs + keamanan dasar ------------------------------------------
-    def test_docs_home_200_and_mentions_midtrans(self):
+    def test_docs_home_200_and_mentions_tripay(self):
         r = self.client.get("/")
         self.assertEqual(r.status_code, 200)
-        self.assertIn("Midtrans", r.get_data(as_text=True))
+        self.assertIn("Tripay", r.get_data(as_text=True))
         self.assertIn("TokoAPI", r.get_data(as_text=True))
 
     def test_health_200(self):
@@ -637,7 +894,9 @@ class TokoAPISecurityReview2TestCase(unittest.TestCase):
             "JWT_SECRET_KEY": "test-secret-yang-cukup-panjang-123456",
             "SECRET_KEY": "test-secret-key-123456",
             "SIM_WEBHOOK_SECRET": "webhook-test-secret",
-            "MIDTRANS_SERVER_KEY": MIDTRANS_TEST_KEY,
+            "TRIPAY_MERCHANT_CODE": TRIPAY_TEST_MERCHANT_CODE,
+            "TRIPAY_API_KEY": TRIPAY_TEST_API_KEY,
+            "TRIPAY_PRIVATE_KEY": TRIPAY_TEST_PRIVATE_KEY,
             "RATE_LIMIT_LOGIN": 5,
         })
         self.client = self.app.test_client()
@@ -708,22 +967,27 @@ class TokoAPISecurityReview2TestCase(unittest.TestCase):
             self.client.get("/api/orders?per_page=xyz",
                             headers=_h(token)).status_code, 400)
 
-    # -- webhook Midtrans: field tak valid -------------------------------
-    def test_webhook_order_id_dict_400_not_500(self):
-        r = self.client.post("/api/webhooks/midtrans", json={
-            "order_id": {"a": 1}, "status_code": "200",
-            "gross_amount": "90000.00",
-            "signature_key": "x" * 128,
-            "transaction_status": "settlement"})
+    # -- webhook Tripay: field tak valid -------------------------------
+    def _tripay_raw(self, payload, event="payment_status"):
+        raw = json.dumps(payload).encode("utf-8")
+        return self.client.post(
+            "/api/webhooks/tripay", data=raw,
+            content_type="application/json",
+            headers={"X-Callback-Signature": _sig_tripay_callback(raw),
+                     "X-Callback-Event": event})
+
+    def test_webhook_merchant_ref_dict_400_not_500(self):
+        r = self._tripay_raw({
+            "reference": "T0001000000000000006",
+            "merchant_ref": {"a": 1},
+            "total_amount": 90000, "fee_customer": 0, "status": "PAID"})
         self.assertEqual(r.status_code, 400)
 
-    def test_webhook_order_id_string_400_not_500(self):
-        mid = "TOKO-abc-123"
-        r = self.client.post("/api/webhooks/midtrans", json={
-            "order_id": mid, "status_code": "200",
-            "gross_amount": "90000.00",
-            "signature_key": _sig_midtrans(mid),
-            "transaction_status": "settlement"})
+    def test_webhook_merchant_ref_string_400_not_500(self):
+        r = self._tripay_raw({
+            "reference": "T0001000000000000006",
+            "merchant_ref": "TOKO-abc-123",
+            "total_amount": 90000, "fee_customer": 0, "status": "PAID"})
         self.assertEqual(r.status_code, 400)
 
     # -- batas nilai -------------------------------------------------------
@@ -803,15 +1067,27 @@ class TokoAPISecurityReview2TestCase(unittest.TestCase):
 
     def test_pay_failed_twice_restores_stock_once(self):
         token, p, order = self._paid_order_setup(stock=10)
-        mid = f"TOKO-{order['id']}-{int(time.time())}"
-        body = {"order_id": mid, "status_code": "200",
-                "gross_amount": "90000.00",
-                "signature_key": _sig_midtrans(mid),
-                "transaction_status": "cancel"}
-        r = self.client.post("/api/webhooks/midtrans", json=body)
+        ref = f"TOKO-{order['id']}-{int(time.time())}"
+        payload = {
+            "reference": "T0001000000000000006",
+            "merchant_ref": ref,
+            "payment_method": "BRI Virtual Account",
+            "payment_method_code": "BRIVA",
+            "total_amount": 90000, "fee_merchant": 4250,
+            "fee_customer": 0, "total_fee": 4250,
+            "amount_received": 85750, "is_closed_payment": 1,
+            "status": "FAILED", "paid_at": None, "note": None}
+        raw = json.dumps(payload).encode("utf-8")
+        headers = {"X-Callback-Signature": _sig_tripay_callback(raw),
+                   "X-Callback-Event": "payment_status"}
+        r = self.client.post("/api/webhooks/tripay", data=raw,
+                             content_type="application/json",
+                             headers=headers)
         self.assertEqual(r.status_code, 200)
         # Notifikasi duplikat: tetap 200, stok TIDAK kembali dua kali.
-        r = self.client.post("/api/webhooks/midtrans", json=body)
+        r = self.client.post("/api/webhooks/tripay", data=raw,
+                             content_type="application/json",
+                             headers=headers)
         self.assertEqual(r.status_code, 200)
         with self.app.app_context():
             self.assertEqual(db.session.get(Product, p["id"]).stock, 10)
@@ -906,7 +1182,9 @@ class TokoAPISecurityReview3TestCase(unittest.TestCase):
             "JWT_SECRET_KEY": "test-secret-yang-cukup-panjang-123456",
             "SECRET_KEY": "test-secret-key-123456",
             "SIM_WEBHOOK_SECRET": "webhook-test-secret",
-            "MIDTRANS_SERVER_KEY": MIDTRANS_TEST_KEY,
+            "TRIPAY_MERCHANT_CODE": TRIPAY_TEST_MERCHANT_CODE,
+            "TRIPAY_API_KEY": TRIPAY_TEST_API_KEY,
+            "TRIPAY_PRIVATE_KEY": TRIPAY_TEST_PRIVATE_KEY,
             "RATE_LIMIT_LOGIN": 5,
         })
         self.client = self.app.test_client()
@@ -1162,14 +1440,14 @@ class TokoAPISecurityReview3TestCase(unittest.TestCase):
         self.assertEqual(r.status_code, 429)
 
     def test_webhook_rate_limit_429(self):
-        # Body tak valid (order_id angka) -> 400, tapi tetap dihitung
+        # Body tak valid (tanpa signature) -> 403, tapi tetap dihitung
         # rate limit; percobaan ke-31 dalam 15 menit -> 429.
         for _ in range(30):
-            r = self.client.post("/api/webhooks/midtrans",
-                                 json={"order_id": 1, "status": "dibayar"})
-            self.assertEqual(r.status_code, 400)
-        r = self.client.post("/api/webhooks/midtrans",
-                             json={"order_id": 1, "status": "dibayar"})
+            r = self.client.post("/api/webhooks/tripay",
+                                 json={"reference": 1, "status": "PAID"})
+            self.assertEqual(r.status_code, 403)
+        r = self.client.post("/api/webhooks/tripay",
+                             json={"reference": 1, "status": "PAID"})
         self.assertEqual(r.status_code, 429)
 
 

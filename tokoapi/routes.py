@@ -1,12 +1,12 @@
 """TokoAPI — semua endpoint.
 
-Pembayaran via Midtrans Snap (milestone 2): storefront meminta token
-lewat POST /api/orders/<id>/pay, status akhir pesanan datang dari
-webhook POST /api/webhooks/midtrans (verifikasi signature_key).
+Pembayaran via Tripay (milestone 2, ganti Midtrans 2026-12-01):
+storefront meminta transaksi lewat POST /api/orders/<id>/pay, status
+akhir pesanan datang dari webhook POST /api/webhooks/tripay
+(verifikasi signature HMAC-SHA256 atas body mentah).
 Endpoint pay-simulation / webhook simulasi DIHAPUS di milestone 2 —
 pintasan "tandai dibayar gratis" tidak boleh ada di toko sungguhan.
 """
-import base64
 import hashlib
 import hmac
 import json
@@ -29,7 +29,7 @@ from .models import (AuditLog, CartItem, LoginAttempt, Order, OrderItem,
 
 bp = Blueprint("api", __name__)
 
-PAYMENT_LABEL = "MIDTRANS"
+PAYMENT_LABEL = "TRIPAY"
 ORDER_EXPIRY = timedelta(minutes=30)
 # Transisi status pesanan yang diizinkan admin.
 TRANSITIONS = {
@@ -579,7 +579,7 @@ def checkout():
                             f"{item.product.stock}", 400)
         order = Order(user_id=g.user.id, status="menunggu_bayar",
                       payment=PAYMENT_LABEL,
-                      payment_note="Menunggu pembayaran via Midtrans.",
+                      payment_note="Menunggu pembayaran via Tripay.",
                       expires_at=_now() + ORDER_EXPIRY)
         db.session.add(order)
         db.session.flush()
@@ -648,23 +648,74 @@ def get_order(order_id):
     return jsonify(order.to_dict())
 
 
-# ------------------------------------------------- Midtrans (milestone 2)
-MIDTRANS_ORDER_PREFIX = "TOKO"
+# ------------------------------------------------- Tripay (milestone 2)
+# Ganti Midtrans 2026-12-01: email aktivasi Midtrans user tak kunjung
+# masuk, user sudah punya akun Tripay. Pola sama: storefront meminta
+# transaksi lewat POST /api/orders/<id>/pay, status akhir pesanan
+# datang dari webhook POST /api/webhooks/tripay (verifikasi signature).
+# Referensi resmi: https://tripay.co.id/developer
+TRIPAY_ORDER_PREFIX = "TOKO"
+TRIPAY_CALLBACK_URL = "https://tokoapi.meyzel.my.id/api/webhooks/tripay"
+TRIPAY_RETURN_URL = "https://tokoapi.meyzel.my.id/toko/"
+# Channel yang ditawarkan storefront (10, daftar akhir 2026-12-01).
+# E-wallet bertipe REDIRECT (checkout_url); QRIS/VA/retail DIRECT.
+# DUA channel DIHAPUS 2026-12-01 setelah terbukti gagal di live Sandbox:
+# - OVO: Tripay menolak ("Undefined parameter customer phone") —
+#   OVO mewajibkan nomor HP pelanggan, dan kami tidak menyimpan nomor
+#   HP (jangan mengarang data user). Pengguna OVO tetap bisa bayar
+#   lewat QRIS (scan dari aplikasi OVO). Bila nanti mau OVO kembali,
+#   tambahkan pengumpulan nomor HP saat checkout.
+# - GOPAY: Tripay menolak ("Payment method is not exists!") — kode
+#   GOPAY memang TIDAK ADA di tabel channel docs resmi Tripay.
+# min_expiry_minutes dari tabel channel docs Tripay: pesanan kita
+# mengunci stok 30 menit, tapi BRIVA/MANDIRIVA/PERMATAVA/ALFAMART
+# menolak expired_time di bawah 60 menit — untuk channel itu
+# expired_time Tripay 60 menit (pesanan sendiri tetap kedaluwarsa
+# 30 menit; bila pelanggan bayar menit ke-31..60, webhook PAID tiba
+# setelah pesanan final -> diabaikan, rekonsiliasi manual).
+# QRIS yang dipakai = "QRIS2" (QRIS standar di dashboard Tripay).
+# Alasan 2026-12-01: kode "QRIS" = "QRIS by ShopeePay" (tombolnya mati
+# di dashboard user), dan "QRISC" (Customizable) butuh pengajuan +
+# volume transaksi Rp10jt — sedangkan "QRIS2" sudah aktif, tanpa syarat,
+# biaya sama (Rp750 + 0,7%).
+TRIPAY_METHODS = {
+    "QRIS2": {"name": "QRIS", "kind": "qris", "min_amount": 1000,
+              "min_expiry_minutes": 10},
+    "BCAVA": {"name": "BCA Virtual Account", "kind": "va",
+              "min_amount": 10000, "min_expiry_minutes": 15},
+    "BRIVA": {"name": "BRI Virtual Account", "kind": "va",
+              "min_amount": 10000, "min_expiry_minutes": 60},
+    "BNIVA": {"name": "BNI Virtual Account", "kind": "va",
+              "min_amount": 10000, "min_expiry_minutes": 15},
+    "MANDIRIVA": {"name": "Mandiri Virtual Account", "kind": "va",
+                  "min_amount": 10000, "min_expiry_minutes": 60},
+    "PERMATAVA": {"name": "Permata Virtual Account", "kind": "va",
+                  "min_amount": 10000, "min_expiry_minutes": 60},
+    "DANA": {"name": "DANA", "kind": "redirect",
+             "min_amount": 1000, "min_expiry_minutes": 15},
+    "SHOPEEPAY": {"name": "ShopeePay", "kind": "redirect",
+                  "min_amount": 1000, "min_expiry_minutes": 15},
+    "ALFAMART": {"name": "Alfamart", "kind": "retail",
+                 "min_amount": 10000, "min_expiry_minutes": 60},
+    "INDOMARET": {"name": "Indomaret", "kind": "retail",
+                  "min_amount": 10000, "min_expiry_minutes": 15},
+}
+TRIPAY_STATUSES = ("UNPAID", "PAID", "EXPIRED", "FAILED", "REFUND")
 
 
-def _midtrans_order_id(order_id):
-    """ID unik per percobaan bayar: TOKO-<id>-<unix>. Segmen tengah
-    memetakan notifikasi webhook kembali ke pesanan kita."""
-    return f"{MIDTRANS_ORDER_PREFIX}-{order_id}-{int(time.time())}"
+def _tripay_merchant_ref(order_id):
+    """Referensi unik per percobaan bayar: TOKO-<id>-<unix>. Segmen
+    tengah memetakan notifikasi webhook kembali ke pesanan kita."""
+    return f"{TRIPAY_ORDER_PREFIX}-{order_id}-{int(time.time())}"
 
 
-def _parse_midtrans_order_id(value):
+def _parse_tripay_merchant_ref(value):
     """Kembalikan id pesanan dari 'TOKO-<id>-<ts>', atau None bila
     formatnya tidak cocok."""
     if not isinstance(value, str):
         return None
     parts = value.split("-")
-    if len(parts) != 3 or parts[0] != MIDTRANS_ORDER_PREFIX:
+    if len(parts) != 3 or parts[0] != TRIPAY_ORDER_PREFIX:
         return None
     try:
         return int(parts[1])
@@ -672,74 +723,123 @@ def _parse_midtrans_order_id(value):
         return None
 
 
-def _midtrans_snap_token(server_key, host, payload):
-    """POST ke Snap /snap/v1/transactions. Kembalikan
-    (token, redirect_url). Mengangkat ValueError bila Midtrans menolak
-    atau responsnya tak valid. Server key TIDAK PERNAH masuk pesan
-    error / log — pemanggil hanya menjawab 502 generik."""
-    body = json.dumps(payload).encode("utf-8")
-    auth = base64.b64encode((server_key + ":").encode("ascii")).decode("ascii")
-    req = urllib.request.Request(
-        host + "/snap/v1/transactions", data=body, method="POST",
-        headers={"Content-Type": "application/json",
-                 "Accept": "application/json",
-                 "Authorization": "Basic " + auth})
+def _tripay_signature(merchant_code, merchant_ref, amount, private_key):
+    """Signature create transaction (docs Tripay):
+    HMAC-SHA256(merchant_code + merchant_ref + amount, private_key)."""
+    raw = f"{merchant_code}{merchant_ref}{amount}"
+    return hmac.new(private_key.encode("utf-8"), raw.encode("utf-8"),
+                    hashlib.sha256).hexdigest()
+
+
+def _tripay_callback_signature(raw_body, private_key):
+    """Signature webhook (docs Tripay): HMAC-SHA256(raw JSON body,
+    private_key) — body MENTAH apa adanya, bukan json.dumps ulang
+    (spasi/format bisa berbeda dan signature jadi tidak cocok)."""
+    return hmac.new(private_key.encode("utf-8"), raw_body,
+                    hashlib.sha256).hexdigest()
+
+
+def _tripay_keys():
+    """Kembalikan (merchant_code, api_key, private_key, host) atau
+    None bila ada yang belum di-set (fail-secure per-endpoint)."""
+    code = current_app.config.get("TRIPAY_MERCHANT_CODE")
+    key = current_app.config.get("TRIPAY_API_KEY")
+    private = current_app.config.get("TRIPAY_PRIVATE_KEY")
+    if not code or not key or not private:
+        return None
+    return code, key, private, current_app.config["TRIPAY_API_HOST"]
+
+
+def _log_tripay_error(http_error):
+    """Catat status + pesan Tripay ke log (tanpa API key) agar kegagalan
+    pembayaran bisa didiagnosis dari journal. Logging tidak boleh
+    menggagalkan request, jadi semua dibungkus try/except."""
+    try:
+        body = http_error.read().decode("utf-8", "replace")
+        msg = json.loads(body).get("message") if body else None
+    except Exception:
+        msg = None
+    try:
+        current_app.logger.warning("tripay HTTP %s: %s",
+                                   http_error.code, msg or "?")
+    except Exception:
+        pass
+
+
+def _tripay_request(api_key, host, path, payload=None):
+    """Satu panggilan HTTP ke Tripay via stdlib urllib (tanpa dependensi
+    baru). Kembalikan dict `data` dari respons. Mengangkat ValueError
+    bila Tripay menolak (HTTP error / success=false) atau tidak bisa
+    dihubungi. API key TIDAK PERNAH masuk pesan error / log."""
+    url = host.rstrip("/") + path
+    if payload is None:
+        req = urllib.request.Request(
+            url, method="GET",
+            headers={"Authorization": "Bearer " + api_key})
+    else:
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=body, method="POST",
+            headers={"Content-Type": "application/json",
+                     "Accept": "application/json",
+                     "Authorization": "Bearer " + api_key})
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        raise ValueError("midtrans menolak permintaan") from e
+        _log_tripay_error(e)
+        raise ValueError("tripay menolak permintaan") from e
     except (urllib.error.URLError, TimeoutError, ValueError) as e:
-        raise ValueError("tidak bisa menghubungi Midtrans") from e
-    token = data.get("token") if isinstance(data, dict) else None
-    redirect = data.get("redirect_url") if isinstance(data, dict) else None
-    if not token or not redirect:
-        raise ValueError("respons Midtrans tidak lengkap")
-    return token, redirect
+        raise ValueError("tidak bisa menghubungi Tripay") from e
+    if not isinstance(data, dict) or not data.get("success"):
+        try:
+            current_app.logger.warning("tripay menolak: %s",
+                                       data.get("message") if isinstance(data, dict) else "?")
+        except Exception:
+            pass
+        raise ValueError("tripay menolak permintaan")
+    return data.get("data") or {}
 
 
-def _midtrans_signature(order_id, status_code, gross_amount, server_key):
-    """signature_key Midtrans: SHA512(order_id + status_code +
-    gross_amount + server_key), gross_amount persis string yang
-    dikirim Midtrans (mis. "90000.00")."""
-    raw = f"{order_id}{status_code}{gross_amount}{server_key}"
-    return hashlib.sha512(raw.encode("utf-8")).hexdigest()
-
-
-def _apply_midtrans_status(order, tx_status):
-    """Terapkan transaction_status Midtrans ke pesanan. Atomic via
-    klaim status (pola _apply_payment_result yang lama): dua notifikasi
-    bersamaan tidak mengembalikan stok 2x. Pemanggil sudah memastikan
-    status masih menunggu_bayar; bila klaim gagal (balapan), muat ulang
-    dan kembalikan apa adanya. Kembalikan order setelah commit."""
-    if tx_status in ("settlement", "capture"):
+def _apply_tripay_status(order, tx_status, reference=None):
+    """Terapkan status Tripay ke pesanan. Atomic via klaim status:
+    dua notifikasi bersamaan tidak mengembalikan stok 2x. Pemanggil
+    sudah memastikan status masih menunggu_bayar; bila klaim gagal
+    (balapan), muat ulang dan kembalikan apa adanya."""
+    if tx_status == "PAID":
         if not _claim_order_status(order, "dibayar"):
             db.session.refresh(order)
             return order
         order.status = "dibayar"
-        order.payment = "MIDTRANS"
-        order.payment_note = "Dibayar via Midtrans."
-        _audit(None, "order.paid_midtrans", "order", order.id, tx_status)
-    elif tx_status == "pending":
+        order.payment = "TRIPAY"
+        if reference:
+            order.payment_ref = reference
+        order.payment_note = "Dibayar via Tripay."
+        _audit(None, "order.paid_tripay", "order", order.id, tx_status)
+    elif tx_status == "UNPAID":
         # Belum ada transisi — tetap menunggu_bayar, tanpa jejak audit
-        # (notifikasi pending bisa datang berkali-kali).
+        # (status ini tidak dikirim webhook; hanya dari cek status).
         return order
-    elif tx_status == "expire":
+    elif tx_status == "EXPIRED":
         if not _claim_order_status(order, "kedaluwarsa"):
             db.session.refresh(order)
             return order
         _restore_stock(order)
         order.status = "kedaluwarsa"
-        order.payment_note = "Pembayaran kedaluwarsa (Midtrans)."
-        _audit(None, "order.expired_midtrans", "order", order.id, tx_status)
-    else:  # cancel, deny, failure
+        if reference:
+            order.payment_ref = reference
+        order.payment_note = "Pembayaran kedaluwarsa (Tripay)."
+        _audit(None, "order.expired_tripay", "order", order.id, tx_status)
+    else:  # FAILED, REFUND
         if not _claim_order_status(order, "gagal"):
             db.session.refresh(order)
             return order
         _restore_stock(order)
         order.status = "gagal"
-        order.payment_note = "Pembayaran gagal via Midtrans."
-        _audit(None, "order.payment_failed_midtrans", "order", order.id,
+        if reference:
+            order.payment_ref = reference
+        order.payment_note = "Pembayaran gagal via Tripay."
+        _audit(None, "order.payment_failed_tripay", "order", order.id,
                tx_status)
     db.session.commit()
     return order
@@ -747,14 +847,15 @@ def _apply_midtrans_status(order, tx_status):
 
 @bp.post("/api/orders/<int:order_id>/pay")
 @login_required
-def pay_midtrans(order_id):
+def pay_tripay(order_id):
     # Rate limit seperti endpoint sensitif lain (refresh/webhook).
     if _rate_limited("pay", request.remote_addr or "unknown", 30, 900):
         return _err("terlalu banyak percobaan, coba lagi nanti", 429)
-    server_key = current_app.config.get("MIDTRANS_SERVER_KEY")
-    if not server_key:
+    keys = _tripay_keys()
+    if keys is None:
         # Fail-secure: pembayaran mati bila key belum di-set.
-        return _err("pembayaran Midtrans belum dikonfigurasi", 503)
+        return _err("pembayaran Tripay belum dikonfigurasi", 503)
+    merchant_code, api_key, private_key, host = keys
     order, err = _order_or_404(order_id)
     if err:
         return err
@@ -764,84 +865,182 @@ def pay_midtrans(order_id):
         return jsonify(order.to_dict()), 410
     if order.status != "menunggu_bayar":
         return _err(f"pesanan sudah {order.status}", 409)
-    payload = {
-        "transaction_details": {
-            "order_id": _midtrans_order_id(order.id),
-            "gross_amount": order.total,
-        },
-        # Jumlah item_details harus sama dengan gross_amount — total
-        # kita memang jumlah persis price*qty tiap item.
-        "item_details": [
-            {"id": str(it.product_id), "price": it.price,
-             "quantity": it.qty, "name": it.product_name}
-            for it in order.items],
-        "customer_details": {
-            "first_name": g.user.name, "email": g.user.email},
-    }
-    try:
-        token, redirect_url = _midtrans_snap_token(
-            server_key, current_app.config["MIDTRANS_SNAP_HOST"], payload)
-    except ValueError:
-        return _err("tidak bisa membuat pembayaran, coba lagi", 502)
-    order.payment = "MIDTRANS"
-    order.payment_note = "Menunggu pembayaran via Midtrans."
-    _audit(g.user.id, "order.pay_midtrans", "order", order.id,
-           "token Snap dibuat")
-    db.session.commit()
-    return jsonify({"snap_token": token, "redirect_url": redirect_url})
-
-
-@bp.post("/api/webhooks/midtrans")
-def webhook_midtrans():
-    # Rate limit dulu: tebakan signature dibatasi sebelum diperiksa.
-    if _rate_limited("webhook-midtrans", request.remote_addr or "unknown",
-                     30, 900):
-        return _err("terlalu banyak percobaan, coba lagi nanti", 429)
-    server_key = current_app.config.get("MIDTRANS_SERVER_KEY")
-    if not server_key:
-        # Fail-secure: webhook mati bila key belum di-set.
-        return _err("webhook Midtrans belum dikonfigurasi", 503)
     data = _json()
     if data is None:
         return _err("body harus JSON", 400)
-    order_id = data.get("order_id")
-    status_code = data.get("status_code")
-    gross_amount = data.get("gross_amount")
-    signature = data.get("signature_key")
-    tx_status = data.get("transaction_status")
-    # Midtrans selalu mengirim keempat field ini sebagai string.
-    if not all(isinstance(v, str) and v for v in
-               (order_id, status_code, gross_amount, signature)):
-        return _err("field webhook tidak lengkap", 400)
-    if tx_status not in ("settlement", "capture", "pending", "expire",
-                         "cancel", "deny", "failure"):
-        return _err("transaction_status tidak dikenal", 400)
-    # Verifikasi signature DULU (hanya butuh payload + server key),
-    # sebelum memuat pesanan apa pun.
-    expect = _midtrans_signature(order_id, status_code, gross_amount,
-                                 server_key)
-    if not hmac.compare_digest(signature, expect):
-        return _err("signature_key salah", 403)
-    our_order_id = _parse_midtrans_order_id(order_id)
-    if our_order_id is None:
-        return _err("order_id tidak dikenal", 400)
-    order, err = _order_or_404(our_order_id)
+    method = (data.get("method") or "").strip().upper()
+    spec = TRIPAY_METHODS.get(method)
+    if spec is None:
+        return _err("metode pembayaran tidak dikenal", 400)
+    if order.total < spec["min_amount"]:
+        minimum = f"{spec['min_amount']:,}".replace(",", ".")
+        return _err(f"total pesanan di bawah minimum {spec['name']} "
+                    f"(Rp{minimum})", 400)
+    # Batas waktu bayar Tripay: kunci stok kita 30 menit, tapi channel
+    # tertentu menolak expired_time di bawah batas minimumnya.
+    expiry_minutes = max(30, spec["min_expiry_minutes"])
+    expired_time = int(time.time()) + expiry_minutes * 60
+    merchant_ref = _tripay_merchant_ref(order.id)
+    customer_name = ((g.user.name or "").strip()
+                     or g.user.email.split("@")[0])
+    items = []
+    for it in order.items:
+        prod = db.session.get(Product, it.product_id)
+        items.append({
+            "sku": prod.sku if prod is not None else str(it.product_id),
+            "name": it.product_name, "price": it.price,
+            "quantity": it.qty})
+    payload = {
+        "method": method,
+        "merchant_ref": merchant_ref,
+        "amount": order.total,
+        "customer_name": customer_name,
+        "customer_email": g.user.email,
+        # customer_phone sengaja TIDAK dikirim: docs Tripay hanya
+        # mewajibkannya untuk channel tertentu (OVO), dan user tidak
+        # menyimpan nomor HP — jangan mengarang data user. OVO kini
+        # ditawarkan atas instruksi 2026-12-01; bila Tripay menolak
+        # transaksi OVO karena phone kosong, lihat catatan di
+        # TRIPAY_METHODS (hapus OVO atau kumpulkan nomor HP).
+        "order_items": items,
+        "callback_url": TRIPAY_CALLBACK_URL,
+        "return_url": TRIPAY_RETURN_URL,
+        "expired_time": expired_time,
+        "signature": _tripay_signature(merchant_code, merchant_ref,
+                                       order.total, private_key),
+    }
+    try:
+        tx = _tripay_request(api_key, host, "/transaction/create", payload)
+    except ValueError:
+        return _err("tidak bisa membuat pembayaran, coba lagi", 502)
+    reference = tx.get("reference") if isinstance(tx, dict) else None
+    if not reference:
+        return _err("tidak bisa membuat pembayaran, coba lagi", 502)
+    order.payment = "TRIPAY"
+    order.payment_method = method
+    order.payment_ref = reference
+    order.payment_note = f"Menunggu pembayaran via Tripay ({spec['name']})."
+    _audit(g.user.id, "order.pay_tripay", "order", order.id,
+           f"{method} {reference}")
+    db.session.commit()
+    return jsonify({
+        "reference": reference,
+        "method": method,
+        "payment_name": tx.get("payment_name") or spec["name"],
+        "pay_code": tx.get("pay_code"),
+        "pay_url": tx.get("pay_url"),
+        "checkout_url": tx.get("checkout_url"),
+        "qr_url": tx.get("qr_url"),
+        "amount": tx.get("amount", order.total),
+        "expired_at": tx.get("expired_time", expired_time),
+        "instructions": tx.get("instructions") or [],
+    })
+
+
+@bp.get("/api/orders/<int:order_id>/payment-status")
+@login_required
+def payment_status(order_id):
+    """Cek status transaksi Tripay untuk pesanan (dipakai tombol
+    'Cek status' + polling storefront). Bila webhook terlewat,
+    endpoint ini menyinkronkan status pesanan dari Tripay."""
+    if _rate_limited("payment-status", request.remote_addr or "unknown",
+                     60, 60):
+        return _err("terlalu banyak percobaan, coba lagi nanti", 429)
+    keys = _tripay_keys()
+    if keys is None:
+        return _err("pembayaran Tripay belum dikonfigurasi", 503)
+    _, api_key, _, host = keys
+    order, err = _order_or_404(order_id)
     if err:
         return err
-    # Jumlah harus cocok persis dengan total pesanan (Decimal: string
-    # "90000.00" dari Midtrans sama dengan 90000).
-    try:
-        amount = Decimal(gross_amount)
-    except InvalidOperation:
-        return _err("gross_amount tidak valid", 400)
-    if amount != Decimal(order.total):
-        return _err("gross_amount tidak cocok dengan total pesanan", 400)
-    # Idempotent: pesanan yang sudah final diabaikan — notifikasi
-    # duplikat dari Midtrans tetap dibalas 200 agar tidak di-retry.
+    if order.user_id != g.user.id and g.user.role != "admin":
+        return _err("bukan pesanan Anda", 403)
     if order.status != "menunggu_bayar":
-        return jsonify(order.to_dict())
-    return jsonify(_apply_midtrans_status(order, tx_status).to_dict())
+        return jsonify({"order": order.to_dict(), "tripay_status": None,
+                        "reference": order.payment_ref or None})
+    if not order.payment_ref:
+        return _err("pesanan ini belum punya transaksi Tripay", 400)
+    try:
+        tx = _tripay_request(
+            api_key, host,
+            "/transaction/detail?reference=" + order.payment_ref)
+    except ValueError:
+        return _err("tidak bisa memeriksa status pembayaran, coba lagi",
+                    502)
+    tx_status = tx.get("status") if isinstance(tx, dict) else None
+    if tx_status not in TRIPAY_STATUSES:
+        return _err("status Tripay tidak dikenal", 502)
+    order = _apply_tripay_status(order, tx_status,
+                                 reference=tx.get("reference"))
+    return jsonify({"order": order.to_dict(), "tripay_status": tx_status,
+                    "reference": order.payment_ref or None})
 
+
+@bp.post("/api/webhooks/tripay")
+def webhook_tripay():
+    # Rate limit dulu: tebakan signature dibatasi sebelum diperiksa.
+    if _rate_limited("webhook-tripay", request.remote_addr or "unknown",
+                     30, 900):
+        return _err("terlalu banyak percobaan, coba lagi nanti", 429)
+    keys = _tripay_keys()
+    if keys is None:
+        # Fail-secure: webhook mati bila key belum di-set.
+        return _err("webhook Tripay belum dikonfigurasi", 503)
+    _, _, private_key, _ = keys
+    # Signature dihitung dari body MENTAH (docs Tripay) — JANGAN pakai
+    # json.dumps ulang (spasi/format bisa berbeda dan signature gagal).
+    raw = request.get_data()
+    signature = request.headers.get("X-Callback-Signature") or ""
+    if not signature or not hmac.compare_digest(
+            signature, _tripay_callback_signature(raw, private_key)):
+        return _err("signature salah", 403)
+    event = request.headers.get("X-Callback-Event") or ""
+    if event != "payment_status":
+        return _err("event callback tidak dikenal", 400)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return _err("body harus JSON", 400)
+    if not isinstance(data, dict):
+        return _err("body harus JSON", 400)
+    reference = data.get("reference")
+    merchant_ref = data.get("merchant_ref")
+    total_amount = data.get("total_amount")
+    fee_customer = data.get("fee_customer") or 0
+    tx_status = data.get("status")
+    if not isinstance(reference, str) or not reference:
+        return _err("field webhook tidak lengkap", 400)
+    if not isinstance(merchant_ref, str) or not merchant_ref:
+        return _err("field webhook tidak lengkap", 400)
+    if tx_status not in TRIPAY_STATUSES:
+        return _err("status tidak dikenal", 400)
+    try:
+        amount = Decimal(str(total_amount))
+        fee = Decimal(str(fee_customer))
+    except (InvalidOperation, ValueError):
+        return _err("total_amount tidak valid", 400)
+    order_id = _parse_tripay_merchant_ref(merchant_ref)
+    if order_id is None:
+        return _err("merchant_ref tidak dikenal", 400)
+    order, err = _order_or_404(order_id)
+    if err:
+        return err
+    # total_amount = total pesanan + fee yang dibebankan ke pelanggan
+    # (fee_customer 0 bila biaya ditanggung merchant — default kami).
+    # CATATAN: reference callback TIDAK harus sama dengan payment_ref
+    # yang tersimpan — pelanggan bisa membayar transaksi dari percobaan
+    # bayar sebelumnya (retry membuat reference baru); yang mengikat
+    # adalah merchant_ref + jumlah + signature yang valid.
+    if amount != Decimal(order.total) + fee:
+        return _err("total_amount tidak cocok dengan total pesanan", 400)
+    # Idempotent: pesanan yang sudah final diabaikan — notifikasi
+    # duplikat dari Tripay tetap dibalas sukses agar tidak di-retry
+    # (Tripay mengulang callback tiap 2 menit, maks 3x, bila respons
+    # kita bukan {"success": true}).
+    if order.status != "menunggu_bayar":
+        return jsonify({"success": True, "order": order.to_dict()})
+    order = _apply_tripay_status(order, tx_status, reference=reference)
+    return jsonify({"success": True, "order": order.to_dict()})
 
 # ------------------------------------------------------------- admin
 @bp.get("/api/admin/orders")
