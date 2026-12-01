@@ -65,6 +65,8 @@ pre {
   font-size: 13px; line-height: 1.5;
 }
 code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 14px; }
+/* Kode sebaris di teks (URL, rumus HMAC) harus membungkus, bukan meluber. */
+p code, li code { overflow-wrap: anywhere; }
 /* Kartu endpoint: badge metode + jalur + siapa + gunanya. */
 .eps { list-style: none; margin: 0; padding: 0; }
 .eps li {

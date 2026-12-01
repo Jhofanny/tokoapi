@@ -39,6 +39,46 @@
   </section>
 
   <section class="card">
+    <h2>Konfigurasi</h2>
+    <p>Bagian ini hanya untuk pengelola atau developer yang menjalankan
+      servernya sendiri. Pembeli tidak perlu menyiapkan apa pun.</p>
+    <h3>Kredensial Tripay</h3>
+    <ul>
+      <li><code>TRIPAY_MERCHANT_CODE</code>, <code>TRIPAY_API_KEY</code>,
+        <code>TRIPAY_PRIVATE_KEY</code> — dari dashboard Tripay
+        (Sandbox: API &amp; Integrasi &gt; Simulator &gt; Merchant
+        &gt; Detail). <strong>API key dan private key RAHASIA</strong> —
+        jangan ditulis di dokumentasi, kode, atau repositori. Tanpa
+        ketiganya, endpoint pay, payment-status, dan webhook menjawab
+        503.</li>
+      <li><code>TRIPAY_IS_PRODUCTION</code> — <code>false</code> =
+        Sandbox (<code>https://tripay.co.id/api-sandbox</code>),
+        <code>true</code> = Production
+        (<code>https://tripay.co.id/api</code>).</li>
+      <li>Callback URL (dikirim di tiap transaksi; URL default merchant
+        bisa diisi sama di dashboard Tripay):
+        <code>https://tokoapi.meyzel.my.id/api/webhooks/tripay</code></li>
+    </ul>
+    <h3>Webhook &amp; signature</h3>
+    <ul>
+      <li>Signature create:
+        <code>HMAC-SHA256(merchant_code + merchant_ref + amount,
+        private_key)</code>.</li>
+      <li><code>merchant_ref</code> ke Tripay berformat
+        <code>TOKO-&lt;id pesanan&gt;-&lt;unix timestamp&gt;</code> — unik
+        tiap percobaan bayar, segmen tengah memetakan kembali ke pesanan.</li>
+      <li>Verifikasi webhook: header
+        <code>X-Callback-Signature = HMAC-SHA256(raw JSON body,
+        private_key)</code> (body mentah apa adanya) dan header
+        <code>X-Callback-Event</code> harus <code>payment_status</code>;
+        <code>total_amount</code> harus sama persis dengan total pesanan
+        + <code>fee_customer</code>, kalau tidak ditolak. Webhook
+        dibalas <code>{"success": true}</code> (Tripay mengulang tiap
+        2 menit, maks 3x, bila respons bukan itu).</li>
+    </ul>
+  </section>
+
+  <section class="card">
     <h2>Endpoint</h2>
     <h3>Autentikasi &amp; akun</h3>
     <ul class="eps">
@@ -69,7 +109,7 @@
       <li><span class="m get">GET</span><code>/api/orders</code><span class="who">Login</span><span class="desc">Pesanan saya</span></li>
       <li><span class="m get">GET</span><code>/api/orders/&lt;id&gt;</code><span class="who">Login</span><span class="desc">Detail pesanan</span></li>
       <li><span class="m post">POST</span><code>/api/orders/&lt;id&gt;/pay</code><span class="who">Login</span><span class="desc">Buat transaksi Tripay, dapat pay_code / qr_url / checkout_url</span></li>
-      <li><span class="m post">POST</span><code>/api/orders/&lt;id&gt;/payment-status</code><span class="who">Login</span><span class="desc">Cek status transaksi Tripay, sinkronkan pesanan</span></li>
+      <li><span class="m get">GET</span><code>/api/orders/&lt;id&gt;/payment-status</code><span class="who">Login</span><span class="desc">Cek status transaksi Tripay, sinkronkan pesanan</span></li>
       <li><span class="m post">POST</span><code>/api/webhooks/tripay</code><span class="who">Webhook</span><span class="desc">Notifikasi Tripay, verifikasi signature HMAC-SHA256</span></li>
     </ul>
     <h3>Admin</h3>
@@ -83,6 +123,23 @@
 
   <section class="card">
     <h2>Pembayaran Tripay</h2>
+    <h3>Untuk pembeli</h3>
+    <p>Setelah checkout, pilih metode bayar: QRIS, virtual account
+      (BCA, BRI, BNI, Mandiri, Permata), DANA, ShopeePay, Alfamart,
+      atau Indomaret. Ikuti instruksi yang tampil — pindai kode QR
+      untuk QRIS, atau salin kode bayar untuk VA/retail — lalu
+      selesaikan pembayaran sebelum batas waktu habis. Status pesanan
+      berubah otomatis menjadi dibayar begitu pembayaran terkonfirmasi;
+      kalau status belum berubah, tekan tombol "Cek status" di halaman
+      pesanan.</p>
+    <ul>
+      <li>Batas waktu bayar 30 menit sejak checkout (kunci stok),
+        kecuali BRIVA, Mandiri VA, Permata VA, dan Alfamart: 60
+        menit.</li>
+      <li>GoPay dan OVO tidak tersedia sebagai pilihan langsung —
+        pengguna OVO tetap bisa bayar lewat QRIS.</li>
+    </ul>
+    <h3>Untuk developer</h3>
     <p>Alur: <code>POST /api/orders/&lt;id&gt;/pay</code> (login, pemilik
       pesanan, body <code>{"method": "QRIS2"}</code>) membuat transaksi
       Tripay dan mengembalikan <code>reference</code> +
@@ -93,50 +150,19 @@
       "Cek status" memakai <code>GET /api/orders/&lt;id&gt;/payment-status</code>
       yang menanyakan Tripay langsung bila webhook terlewat.</p>
     <ul>
-      <li><code>TRIPAY_MERCHANT_CODE</code>, <code>TRIPAY_API_KEY</code>,
-        <code>TRIPAY_PRIVATE_KEY</code> — kredensial dari dashboard
-        Tripay (Sandbox: API &amp; Integrasi &gt; Simulator &gt; Merchant
-        &gt; Detail). API key + private key RAHASIA. Tanpa ketiganya,
-        endpoint pay, payment-status, dan webhook menjawab 503.</li>
-      <li><code>TRIPAY_IS_PRODUCTION</code> — <code>false</code> =
-        Sandbox (<code>https://tripay.co.id/api-sandbox</code>),
-        <code>true</code> = Production
-        (<code>https://tripay.co.id/api</code>).</li>
-      <li>Callback URL (dikirim di tiap transaksi; URL default merchant
-        bisa diisi sama di dashboard Tripay):
-        <code>https://tokoapi.meyzel.my.id/api/webhooks/tripay</code></li>
-      <li><code>merchant_ref</code> ke Tripay berformat
-        <code>TOKO-&lt;id pesanan&gt;-&lt;unix timestamp&gt;</code> — unik
-        tiap percobaan bayar, segmen tengah memetakan kembali ke pesanan.</li>
-      <li>Signature create:
-        <code>HMAC-SHA256(merchant_code + merchant_ref + amount,
-        private_key)</code>.</li>
-      <li>Verifikasi webhook: header
-        <code>X-Callback-Signature = HMAC-SHA256(raw JSON body,
-        private_key)</code> (body mentah apa adanya) dan header
-        <code>X-Callback-Event</code> harus <code>payment_status</code>;
-        <code>total_amount</code> harus sama persis dengan total pesanan
-        + <code>fee_customer</code>, kalau tidak ditolak. Webhook
-        dibalas <code>{"success": true}</code> (Tripay mengulang tiap
-        2 menit, maks 3x, bila respons bukan itu).</li>
       <li>Pemetaan status: <code>PAID</code> &rarr; dibayar;
         <code>UNPAID</code> &rarr; tetap menunggu bayar;
         <code>EXPIRED</code> &rarr; kedaluwarsa (stok kembali);
         <code>FAILED</code>/<code>REFUND</code> &rarr; gagal
         (stok kembali).</li>
-      <li>Channel yang ditawarkan: QRIS (QRIS2), VA BCA/BRI/BNI/Mandiri/
-        Permata, DANA, ShopeePay, Alfamart, Indomaret. Catatan: GoPay
-        dihapus 2026-12-01 — Tripay menolaknya live ("Payment method is
-        not exists!"); OVO dihapus 2026-12-01 — Tripay mewajibkan nomor
-        HP pelanggan yang tidak kami simpan (pengguna OVO tetap bisa
-        bayar lewat QRIS). Batas waktu bayar 30 menit (kunci stok),
-        kecuali BRIVA/Mandiri VA/Permata VA/Alfamart: 60 menit (minimum
-        channel menurut docs Tripay).</li>
       <li>Notifikasi duplikat diabaikan (idempotent): pesanan yang sudah
         final tidak berubah lagi, webhook tetap dibalas sukses.</li>
       <li>Pesanan yang sudah kedaluwarsa sebelum notifikasi PAID tiba
         tidak lagi bisa dibayar — pembayaran telat itu diabaikan dan
         perlu rekonsiliasi manual di dashboard Tripay.</li>
+      <li>Channel yang dihapus: GoPay (ditolak Tripay live, 2026-12-01)
+        dan OVO (Tripay mewajibkan nomor HP pelanggan yang tidak kami
+        simpan, 2026-12-01).</li>
     </ul>
   </section>
 
