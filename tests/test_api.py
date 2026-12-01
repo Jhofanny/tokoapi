@@ -848,6 +848,57 @@ class TokoAPITestCase(unittest.TestCase):
                             headers=_h(self.admin_token))
         self.assertEqual(r.status_code, 400)  # menunggu_bayar -> selesai tak valid
 
+    def test_admin_sales_report_sums_paid_only(self):
+        # 1 pesanan dibayar lalu dikirim (2 x 45000 = 90000),
+        # 1 menunggu bayar (25000), 1 gagal (18000).
+        token, p, order1 = self._paid_order_setup()
+        ref = self._tripay_ref(order1["id"])
+        self.assertEqual(
+            self._tripay_webhook(ref, "PAID").status_code, 200)
+        self.assertEqual(self.client.put(
+            f"/api/admin/orders/{order1['id']}",
+            json={"status": "dikirim"},
+            headers=_h(self.admin_token)).status_code, 200)
+        self._paid_order_setup(price=25000, qty=1, sku="SKU-2")
+        token3, p3, order3 = self._paid_order_setup(
+            price=18000, qty=1, sku="SKU-3")
+        ref3 = self._tripay_ref(order3["id"])
+        self.assertEqual(
+            self._tripay_webhook(ref3, "FAILED",
+                                 total_amount=18000).status_code, 200)
+        r = self.client.get("/api/admin/reports/sales",
+                            headers=_h(self.admin_token))
+        self.assertEqual(r.status_code, 200)
+        d = r.get_json()
+        self.assertEqual(d["revenue_total"], 90000)
+        self.assertEqual(d["paid_orders"], 1)
+        self.assertEqual(d["orders_by_status"]["dikirim"], 1)
+        self.assertEqual(d["orders_by_status"]["menunggu_bayar"], 1)
+        self.assertEqual(d["orders_by_status"]["gagal"], 1)
+        self.assertEqual(len(d["top_products"]), 1)
+        self.assertEqual(d["top_products"][0]["product_name"],
+                         "Kopi Arabika 250g")
+        self.assertEqual(d["top_products"][0]["qty"], 2)
+        self.assertEqual(d["top_products"][0]["revenue"], 90000)
+        self.assertEqual(len(d["revenue_by_day"]), 1)
+        self.assertEqual(d["revenue_by_day"][0]["revenue"], 90000)
+        self.assertEqual(d["revenue_by_day"][0]["orders"], 1)
+
+    def test_admin_sales_report_empty_and_forbidden(self):
+        r = self.client.get("/api/admin/reports/sales",
+                            headers=_h(self.admin_token))
+        self.assertEqual(r.status_code, 200)
+        d = r.get_json()
+        self.assertEqual(d["revenue_total"], 0)
+        self.assertEqual(d["paid_orders"], 0)
+        self.assertEqual(d["orders_by_status"], {})
+        self.assertEqual(d["top_products"], [])
+        self.assertEqual(d["revenue_by_day"], [])
+        token = self._user_token()
+        r = self.client.get("/api/admin/reports/sales",
+                            headers=_h(token))
+        self.assertEqual(r.status_code, 403)
+
     def test_audit_log_records_admin_and_payment(self):
         token, p, order = self._paid_order_setup()
         ref = self._tripay_ref(order["id"])

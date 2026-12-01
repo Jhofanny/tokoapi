@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from flask import Blueprint, current_app, g, jsonify, request
-from sqlalchemy import update
+from sqlalchemy import func, update
 
 from .auth import (EMAIL_RE, MAX_PASSWORD_LEN, admin_required,
                    current_user_from_token, hash_password, login_required,
@@ -1098,3 +1098,48 @@ def audit_logs():
     logs = (AuditLog.query.order_by(AuditLog.id.desc()).limit(100).all())
     return jsonify({"items": [l.to_dict() for l in logs],
                     "total": len(logs)})
+
+
+# Status pesanan yang dihitung sebagai pendapatan (sudah dibayar).
+PAID_STATUSES = ("dibayar", "dikirim", "selesai")
+
+
+@bp.get("/api/admin/reports/sales")
+@admin_required
+def admin_sales_report():
+    """Ringkasan penjualan untuk dashboard penjual (milestone 3).
+
+    Agregasi di server supaya selalu benar tanpa paging semua pesanan:
+    pendapatan hanya dari pesanan berstatus dibayar/dikirim/selesai.
+    """
+    paid = Order.status.in_(PAID_STATUSES)
+    revenue_total = (db.session.query(func.coalesce(func.sum(Order.total), 0))
+                     .filter(paid).scalar())
+    by_status = dict(db.session.query(Order.status, func.count(Order.id))
+                     .group_by(Order.status).all())
+    top = (db.session.query(
+        OrderItem.product_name,
+        func.sum(OrderItem.qty).label("qty"),
+        func.sum(OrderItem.price * OrderItem.qty).label("revenue"))
+        .join(Order, OrderItem.order_id == Order.id)
+        .filter(paid)
+        .group_by(OrderItem.product_name)
+        .order_by(func.sum(OrderItem.qty).desc())
+        .limit(5).all())
+    per_day = (db.session.query(
+        func.date(Order.created_at).label("day"),
+        func.sum(Order.total).label("revenue"),
+        func.count(Order.id).label("orders"))
+        .filter(paid)
+        .group_by("day")
+        .order_by(func.date(Order.created_at).desc())
+        .limit(14).all())
+    return jsonify({
+        "revenue_total": int(revenue_total),
+        "paid_orders": sum(by_status.get(s, 0) for s in PAID_STATUSES),
+        "orders_by_status": by_status,
+        "top_products": [{"product_name": t[0], "qty": int(t[1]),
+                          "revenue": int(t[2])} for t in top],
+        "revenue_by_day": [{"day": d[0], "revenue": int(d[1]),
+                            "orders": int(d[2])} for d in per_day],
+    })

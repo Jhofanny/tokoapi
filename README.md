@@ -5,7 +5,7 @@
 REST API e-commerce dengan Flask + SQLite. Daftar, login, cari produk, isi keranjang, checkout, bayar — semua lewat HTTP request, semua dalam rupiah.
 
 [![Live](https://img.shields.io/badge/live-tokoapi.meyzel.my.id-0f766e)](https://tokoapi.meyzel.my.id/)
-[![Tests](https://img.shields.io/badge/tests-99%20passing-0f766e)](#tes)
+[![Tests](https://img.shields.io/badge/tests-102%20passing-0f766e)](#tes)
 [![Python](https://img.shields.io/badge/python-3.12-blue)](#jalankan-lokal)
 [![Flask](https://img.shields.io/badge/flask-3.x-black)](#jalankan-lokal)
 
@@ -122,7 +122,7 @@ ADMIN_EMAIL=admin@toko.local ADMIN_PASSWORD='YangKuat123' \
 ### Tes
 
 ```bash
-./venv/bin/python -m unittest discover -s tests -v   # 99 tes
+./venv/bin/python -m unittest discover -s tests -v   # 102 tes
 ```
 
 ## Struktur
@@ -136,7 +136,7 @@ tokoapi/                 # package aplikasi
   cli.py                # seed-admin + sweep-expired-orders
   templates/docs.html   # halaman dokumentasi
   static/docs.css
-tests/test_api.py       # 99 tes unittest
+tests/test_api.py       # 102 tes unittest
 wsgi.py                 # entry Gunicorn
 docs/                   # design doc + security review + bukti skill
 ```
