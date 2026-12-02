@@ -1,0 +1,71 @@
+# .github/workflows/ci-cd.yml — TokoAPI
+# Dibuat 2026-12-02, disesuaikan dari riset CI/CD untuk repo Jhofanny/tokoapi.
+# CARA PASANG: file ini TIDAK bisa di-push lewat GitHub App (403 untuk folder
+# .github/workflows). Buat manual di github.com: repo tokoapi -> Add file ->
+# Create new file -> path .github/workflows/ci-cd.yml -> paste isi file ini
+# -> Commit new file ke main. Baru setelah itu tambah Secrets (lihat bawah).
+
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false # deploy jangan dibatalkan di tengah jalan
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12" # VPS + lokal sama-sama Python 3.12.3
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          # pytest TIDAK diperlukan: 102 tes TokoAPI memakai unittest bawaan
+          # Python (lihat docstring tests/test_api.py).
+
+      - name: Run tests
+        # python -m unittest discover: 102 tes, DB SQLite in-memory +
+        # secret test eksplisit (diatur sendiri oleh tests/test_api.py),
+        # Tripay selalu di-mock, tidak pernah ke internet.
+        # Tes gagal -> job gagal -> job deploy (needs: test) tidak jalan.
+        run: python -m unittest discover -s tests -v
+
+  deploy:
+    needs: test
+    if: github.event_name == 'push' # PR hanya dites, tidak pernah deploy
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Deploy to VPS over SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          fingerprint: ${{ secrets.VPS_FINGERPRINT }}
+          script: |
+            set -euo pipefail
+            cd /opt/tokoapi
+            git fetch origin main
+            git reset --hard origin/main
+            /opt/tokoapi/venv/bin/pip install -r requirements.txt
+            sudo systemctl restart tokoapi
+            sleep 2
+            systemctl is-active --quiet tokoapi # is-active tidak butuh sudo
+            curl -fsS http://127.0.0.1:8002/api/health
